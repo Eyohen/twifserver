@@ -2004,7 +2004,9 @@ router.get('/invoices/sent', asyncHandler(async (req, res) => {
         ? `("SentInvoice"."payload"->>'archivedAt') IS NOT NULL`
         : `("SentInvoice"."payload"->>'archivedAt') IS NULL`)],
     },
-    order: [['createdAt', 'DESC']],
+    // Most recently updated first, so the 100 returned are the 100 most recently
+    // touched — an old invoice that just had a payment must not fall off the list.
+    order: [['updatedAt', 'DESC'], ['createdAt', 'DESC']],
     limit: 100,
   });
   // Orders left reading "Assigned" after their tailor was taken off (before
