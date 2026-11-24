@@ -754,6 +754,21 @@ const storeShortLabel = (key) => {
   return name.replace(/\s+Store$/i, '') || name;
 };
 
+// When the invoice last had PAYMENT activity: the first payment (at creation),
+// a later payment, an approval, a flag, a clarification or a clearance. Order
+// sheet and production changes (a tailor assigned, a status moved, Ready) touch
+// the invoice row too, so the row's own updatedAt cannot be used to rank
+// invoices for Accounts. Derived from the stamps the payment flows already
+// write, so invoices from before this existed are covered without a migration.
+const paymentActivityAt = (createdAt, payload = {}) => {
+  const stamps = [createdAt, payload.paymentUpdatedAt, payload.clarifiedAt, payload.accountApprovedAt];
+  (Array.isArray(payload.paymentHistory) ? payload.paymentHistory : []).forEach((entry) => {
+    if (entry) stamps.push(entry.recordedAt, entry.reviewedAt, entry.clarifiedAt);
+  });
+  const times = stamps.map((value) => (value ? new Date(value).getTime() : NaN)).filter((time) => Number.isFinite(time));
+  return times.length ? new Date(Math.max(...times)) : new Date(0);
+};
+
 const formatSentInvoice = (invoice) => {
   const payload = invoice.payload || {};
   const firstItem = Array.isArray(payload.items) ? payload.items[0] : null;
@@ -774,6 +789,9 @@ const formatSentInvoice = (invoice) => {
     // When the invoice last changed — a payment, a review, an edit — so Accounts
     // can list the most recently touched first.
     updatedAt: (invoice.updatedAt || invoice.createdAt || new Date()).toISOString(),
+    // Payment activity only — what Accounts sorts by. Unlike updatedAt it does
+    // not move when the order sheet or production changes.
+    paymentUpdatedAt: paymentActivityAt(invoice.createdAt || new Date(), payload).toISOString(),
     createdAtLabel: new Intl.DateTimeFormat('en-GB', {
       day: '2-digit',
       month: 'short',
@@ -1997,18 +2015,45 @@ router.get('/invoices/sent', asyncHandler(async (req, res) => {
   // Archived invoices are left out of every list. The Owner and Admin can ask
   // for the archived ones alone (?archived=true) to look at or restore them.
   const wantsArchived = String(req.query.archived || '') === 'true' && ['owner', 'admin'].includes(req.staff?.role);
-  const rows = await SentInvoice.findAll({
-    where: {
-      ...(scopedToOwnStore ? { store: req.staff.store } : {}),
-      [Op.and]: [db.sequelize.literal(wantsArchived
-        ? `("SentInvoice"."payload"->>'archivedAt') IS NOT NULL`
-        : `("SentInvoice"."payload"->>'archivedAt') IS NULL`)],
-    },
-    // Most recently updated first, so the 100 returned are the 100 most recently
-    // touched — an old invoice that just had a payment must not fall off the list.
-    order: [['updatedAt', 'DESC'], ['createdAt', 'DESC']],
-    limit: 100,
-  });
+  const where = {
+    ...(scopedToOwnStore ? { store: req.staff.store } : {}),
+    [Op.and]: [db.sequelize.literal(wantsArchived
+      ? `("SentInvoice"."payload"->>'archivedAt') IS NOT NULL`
+      : `("SentInvoice"."payload"->>'archivedAt') IS NULL`)],
+  };
+  let rows;
+  if (req.staff?.role === 'accounts') {
+    // Accounts rank invoices by payment activity, not by the row's updatedAt,
+    // which an order sheet or production change also moves. The database cannot
+    // order by that, so the payment stamps alone are read for every invoice
+    // (small, with no images), ranked here, and only the top 100 loaded in full.
+    const stamps = await SentInvoice.findAll({
+      where,
+      attributes: ['id', 'createdAt', [db.sequelize.literal(`jsonb_build_object(
+        'paymentUpdatedAt', "SentInvoice"."payload"->'paymentUpdatedAt',
+        'clarifiedAt', "SentInvoice"."payload"->'clarifiedAt',
+        'accountApprovedAt', "SentInvoice"."payload"->'accountApprovedAt',
+        'paymentHistory', (SELECT jsonb_agg(jsonb_build_object('recordedAt', e->'recordedAt', 'reviewedAt', e->'reviewedAt', 'clarifiedAt', e->'clarifiedAt'))
+          FROM jsonb_array_elements(CASE WHEN jsonb_typeof("SentInvoice"."payload"->'paymentHistory') = 'array' THEN "SentInvoice"."payload"->'paymentHistory' ELSE '[]'::jsonb END) e))`), 'stamps']],
+      raw: true,
+    });
+    const rankedIds = stamps
+      .map((row) => ({ id: row.id, at: paymentActivityAt(row.createdAt, row.stamps || {}).getTime(), created: new Date(row.createdAt).getTime() }))
+      .sort((a, b) => (b.at - a.at) || (b.created - a.created))
+      .slice(0, 100)
+      .map((row) => row.id);
+    const full = await SentInvoice.findAll({ where: { id: rankedIds } });
+    const position = new Map(rankedIds.map((id, index) => [id, index]));
+    rows = full.sort((a, b) => position.get(a.id) - position.get(b.id));
+  } else {
+    rows = await SentInvoice.findAll({
+      where,
+      // Most recently updated first, so the 100 returned are the 100 most recently
+      // touched — an old invoice that just had a payment must not fall off the list.
+      order: [['updatedAt', 'DESC'], ['createdAt', 'DESC']],
+      limit: 100,
+    });
+  }
   // Orders left reading "Assigned" after their tailor was taken off (before
   // unassigning moved them back) are put right as they are listed, so the
   // store can edit them again.
@@ -2472,6 +2517,7 @@ router.patch('/invoices/:invoiceNumber/account-approval', requireRole('accounts'
       ...payload,
       accountApprovalStatus,
       accountApprovalNote: storedNote,
+      paymentUpdatedAt: new Date().toISOString(),
       accountApprovedAt: accountApprovalStatus === 'Approved' ? new Date().toISOString() : null,
       // Who decided, so the invoice's timeline can say more than that it
       // happened.
@@ -2550,7 +2596,7 @@ router.patch('/invoices/:invoiceNumber/payments/:paymentId/review', requireRole(
     reviewedAt: when,
   };
   const nextHistory = history.map((item, position) => (position === index ? updatedEntry : item));
-  await invoice.update({ payload: { ...invoice.payload, paymentHistory: nextHistory } });
+  await invoice.update({ payload: { ...invoice.payload, paymentHistory: nextHistory, paymentUpdatedAt: new Date().toISOString() } });
 
   const refreshed = await SentInvoice.findOne({ where: { invoiceNumber: req.params.invoiceNumber } });
   const verb = status === 'Approved' ? 'approved' : 'flagged for clarification';
@@ -2587,7 +2633,7 @@ router.patch('/invoices/:invoiceNumber/payments/:paymentId/clarify', requireRole
     clarifiedAt: new Date().toISOString(),
   };
   const nextHistory = history.map((item, position) => (position === index ? updatedEntry : item));
-  await invoice.update({ payload: { ...invoice.payload, paymentHistory: nextHistory } });
+  await invoice.update({ payload: { ...invoice.payload, paymentHistory: nextHistory, paymentUpdatedAt: new Date().toISOString() } });
 
   const refreshed = await SentInvoice.findOne({ where: { invoiceNumber: req.params.invoiceNumber } });
   await notifyRoles(
@@ -2716,7 +2762,7 @@ router.patch('/invoices/:invoiceNumber/payment', requireRole('accounts', 'owner'
 
   await invoice.update({
     paymentStatus,
-    payload: { ...payload, paid: totalPaid, paymentMethod: method, paymentHistory: history, paymentEvidence: evidence },
+    payload: { ...payload, paid: totalPaid, paymentMethod: method, paymentHistory: history, paymentEvidence: evidence, paymentUpdatedAt: new Date().toISOString() },
   });
 
   const refreshed = await SentInvoice.findOne({ where: { invoiceNumber: req.params.invoiceNumber } });
@@ -3904,6 +3950,18 @@ router.patch('/jobs/:invoiceNumber/assignments', requireRole('production_manager
   };
   await saveOrderSheet(invoice, nextSheet);
 
+  // Fabric Inventory released before a tailor was named is recorded as "not
+  // assigned yet"; now that there is one, the record names them.
+  for (const [index, item] of items.entries()) {
+    const [firstTailor] = item.tailors || [];
+    if (firstTailor && requestedIndexes.has(index)) {
+      await InventoryAllocation.update(
+        { tailorName: firstTailor },
+        { where: { invoiceNumber: invoice.invoiceNumber, itemIndex: index, tailorName: NO_TAILOR_YET } },
+      );
+    }
+  }
+
   const newlyAssigned = everyone.filter((name) => !previouslyAssigned.has(name));
   const assignedStaff = newlyAssigned.length ? await StaffUser.findAll({
     where: { displayName: { [Op.in]: newlyAssigned }, role: 'tailor', status: 'active' },
@@ -4479,8 +4537,17 @@ router.patch('/inventory-edit-requests/:id/review', requireRole('owner', 'admin'
 // fabric still works: it arrives as a list of one.
 // Releasing stock is the approval, so it is Inventory's (or the Owner's and
 // Admin's) to give — Production asks, it does not release.
+// What the allocation record says until Production names a tailor for the
+// garment; it is replaced then (see the assignment route).
+const NO_TAILOR_YET = 'Not assigned yet';
+
 router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admin'), asyncHandler(async (req, res) => {
-  const { trackingToken: token, tailorName } = req.body;
+  const { trackingToken: token } = req.body;
+  // Inventory may release fabric before Production has assigned a tailor, so a
+  // tailor is optional here. Without one the allocation is recorded as not
+  // assigned yet and the order is NOT treated as assigned.
+  const assignedTailor = req.body.tailorName && req.body.tailorName !== 'Unassigned' ? String(req.body.tailorName) : '';
+  const tailorName = assignedTailor || NO_TAILOR_YET;
   // Which garment this allocation is for. Undefined/null means the whole
   // job — the only option before fabric was tracked per item, and still how
   // a legacy sheet with no real `items` array is allocated.
@@ -4496,11 +4563,11 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
     .filter((line) => line?.fabricId)
     .map((line) => ({ fabricId: line.fabricId, amount: inventoryDecimal(line.quantity), fromStore: line.fromStore ? String(line.fromStore).trim().toLowerCase() : '' }));
 
-  if (!token || !tailorName || tailorName === 'Unassigned' || !lines.length
+  if (!token || !lines.length
     || lines.some((line) => !Number.isFinite(line.amount) || line.amount <= 0)) {
     return res.status(400).json({
       success: false,
-      message: 'Fabric, assigned tailor, order sheet, and a positive usage quantity are required',
+      message: 'Fabric, order sheet, and a positive usage quantity are required',
     });
   }
 
@@ -4640,10 +4707,10 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
             fabricUnit: withFabric.fabricUnit,
           } : {};
         })(),
-        tailor: orderSheet.tailor && orderSheet.tailor !== 'Unassigned' ? orderSheet.tailor : tailorName,
+        tailor: orderSheet.tailor && orderSheet.tailor !== 'Unassigned' ? orderSheet.tailor : (assignedTailor || 'Unassigned'),
       };
     } else {
-      nextOrderSheet = { ...orderSheet, ...itemFields, tailor: tailorName };
+      nextOrderSheet = { ...orderSheet, ...itemFields, tailor: assignedTailor || orderSheet.tailor || 'Unassigned' };
     }
     await invoice.update({ payload: { ...payload, orderSheet: nextOrderSheet } }, { transaction });
 
