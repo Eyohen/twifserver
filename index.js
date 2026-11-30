@@ -2,6 +2,7 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
+const compression = require('compression');
 const morgan = require('morgan');
 const cookieParser = require('cookie-parser');
 const rateLimit = require('express-rate-limit');
@@ -51,6 +52,9 @@ const allowedOrigins = new Set([
 
 app.set('trust proxy', 1);
 
+// Responses are sent compressed. The order lists carry photographs as text, which
+// shrinks a good deal, and every page load asks for them.
+app.use(compression());
 app.use(helmet());
 app.use(cors({
   origin(origin, callback) {

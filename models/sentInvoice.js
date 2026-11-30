@@ -86,6 +86,14 @@ module.exports = (sequelize, DataTypes) => {
   }, {
     tableName: 'SentInvoices',
     timestamps: true,
+    // The lists read the most recently updated (or created) invoices. Without
+    // these the database sorts every invoice, and reads every one's whole record
+    // (photos and all) to do it, on each page load. A plain sync() adds an index
+    // that is missing without touching the table's data.
+    indexes: [
+      { fields: ['updatedAt', 'createdAt'] },
+      { fields: ['createdAt'] },
+    ],
   });
 
   return SentInvoice;
