@@ -34,6 +34,7 @@ const CHANNEL_BY_EVENT = {
   inventory_edit_approved: 'Inventory',
   inventory_edit_rejected: 'Inventory',
   fabric_allocated: 'Inventory',
+  fabric_released: 'Inventory',
   fabric_requested: 'Inventory',
   fabric_declined: 'Production',
   job_comment: 'Production',
@@ -61,6 +62,7 @@ const TITLE_BY_EVENT = {
   inventory_edit_approved: 'Inventory edit approved',
   inventory_edit_rejected: 'Inventory edit rejected',
   fabric_allocated: 'Fabric allocated to a job',
+  fabric_released: 'Fabric removed from a job',
   fabric_requested: 'Fabric awaiting Inventory approval',
   fabric_declined: 'Fabric declined by Inventory',
   job_comment: 'New comment on a job',
@@ -641,7 +643,10 @@ const buildInvoiceHtmlPayload = (body = {}) => {
     store: body.store || 'lekki',
     invoiceNumber: body.invoiceNumber || invoiceNumber(),
     invoiceDate: body.invoiceDate || new Date(),
-    dueDate: body.dueDate || new Date(),
+    // Only used to draw a document. An invoice carries no date of its own: the
+    // delivery date is the one chosen on its order sheet, so a new invoice has
+    // none to print yet.
+    deliveryDate: body.deliveryDate || '',
     customer: body.customer || {},
     items: Array.isArray(body.items) ? body.items : [],
     subtotal: body.subtotal,
@@ -760,6 +765,30 @@ const storeShortLabel = (key) => {
 // the invoice row too, so the row's own updatedAt cannot be used to rank
 // invoices for Accounts. Derived from the stamps the payment flows already
 // write, so invoices from before this existed are covered without a migration.
+// The day the customer first paid anything, in full or in part: the earliest
+// payment on the invoice, by the date it says it was paid on or, failing that,
+// when it was recorded. Older invoices that were paid before payments were kept
+// one by one have no date of their own, so the day they were raised stands in.
+// An invoice nobody has paid has none.
+const firstPaymentAt = (createdAt, payload = {}) => {
+  const history = Array.isArray(payload.paymentHistory) ? payload.paymentHistory : [];
+  const dated = history
+    .filter((entry) => Number(entry?.amount) > 0)
+    .map((entry) => {
+      const raw = entry.paidOn || entry.recordedAt;
+      const at = raw ? new Date(String(raw).length === 10 ? `${raw}T00:00:00` : raw) : null;
+      return at && !Number.isNaN(at.getTime()) ? { raw: String(raw), at } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.at - b.at);
+  if (dated.length) return dated[0].raw;
+  const paid = Number(payload.paid ?? payload.amountPaid ?? payload.amountReceived ?? payload.paymentAmount ?? 0);
+  if (history.some((entry) => Number(entry?.amount) > 0) || paid > 0) {
+    return createdAt ? new Date(createdAt).toISOString() : null;
+  }
+  return null;
+};
+
 const paymentActivityAt = (createdAt, payload = {}) => {
   const stamps = [createdAt, payload.paymentUpdatedAt, payload.clarifiedAt, payload.accountApprovedAt];
   (Array.isArray(payload.paymentHistory) ? payload.paymentHistory : []).forEach((entry) => {
@@ -814,7 +843,11 @@ const formatSentInvoice = (invoice) => {
     accountApprovedBy: payload.accountApprovedBy || null,
     item: firstItem?.description || '',
     pieces: Number(firstItem?.quantity || 1),
-    deliveryDate: payload.dueDate || payload.deliveryDate || '',
+    // Chosen on the order sheet and nowhere else, so every screen reads one date.
+    deliveryDate: payload.orderSheet?.delivery || '',
+    // When the customer first paid, whether in full or in part. The Orders list
+    // shows this as the date the order was created.
+    firstPaymentAt: firstPaymentAt(invoice.createdAt, payload),
     itemNote: firstItem?.note || (Array.isArray(payload.notes) ? payload.notes[0] : '') || '',
     trackingToken: payload.trackingToken || trackingTokenFromUrl(payload.trackingUrl),
     trackingUrl: payload.trackingUrl || (payload.trackingToken ? trackingUrlForToken(payload.trackingToken) : ''),
@@ -854,7 +887,6 @@ const formatSentInvoice = (invoice) => {
     paid: payload.paid ?? payload.amountPaid ?? payload.amountReceived ?? payload.paymentAmount ?? null,
     paymentHistory: paymentHistoryForList(payload.paymentHistory),
     invoiceDate: payload.invoiceDate || invoice.createdAt,
-    dueDate: payload.dueDate || '',
     notes: payload.notes || '',
     storeKey: invoice.store,
     paymentMethodKey: payload.paymentMethod || '',
@@ -863,11 +895,24 @@ const formatSentInvoice = (invoice) => {
 };
 
 const findSentInvoiceByTrackingToken = async (token) => {
-  const invoices = await SentInvoice.findAll({
+  const value = String(token || '');
+  if (!value) return undefined;
+  // This runs on every poll of the customer tracking page, so the database
+  // narrows it to the few rows that could match instead of sending every
+  // invoice (with its embedded photos) to be searched here. The exact test
+  // below is the original one and still decides the answer.
+  const likeEscaped = value.replace(/[\\%_]/g, (char) => `\\${char}`);
+  const candidates = await SentInvoice.findAll({
+    where: {
+      [Op.or]: [
+        db.sequelize.where(db.sequelize.literal(`("SentInvoice"."payload"->>'trackingToken')`), value),
+        db.sequelize.where(db.sequelize.literal(`("SentInvoice"."payload"->>'trackingUrl')`), { [Op.like]: `%/c/${likeEscaped}%` }),
+      ],
+    },
     order: [['createdAt', 'DESC']],
   });
 
-  return invoices.find((invoice) => {
+  return candidates.find((invoice) => {
     const payload = invoice.payload || {};
     return payload.trackingToken === token || trackingTokenFromUrl(payload.trackingUrl) === token;
   });
@@ -1666,7 +1711,16 @@ router.get('/customers', asyncHandler(async (req, res) => {
   });
   const customerIds = customerRecords.map((customer) => customer.id);
   const [sentInvoices, shopifyOrderRecords] = await Promise.all([
-    SentInvoice.findAll({ order: [['createdAt', 'DESC']], limit: 500 }),
+    // Only what the customer figures are worked out from. The whole record carries
+    // every style photograph and receipt on the order, and reading 500 of them
+    // took most of the time this page needed.
+    SentInvoice.findAll({
+      attributes: ['id', 'createdAt', 'store', 'customerId', 'customerName', 'customerEmail', 'customerPhone', 'total',
+        [db.sequelize.literal(`CASE WHEN jsonb_typeof("SentInvoice"."payload"->'orderSheet') IS DISTINCT FROM 'object' THEN '{}'::jsonb
+          ELSE jsonb_build_object('orderSheet', jsonb_build_object('measurements', "SentInvoice"."payload"->'orderSheet'->'measurements')) END`), 'payload']],
+      order: [['createdAt', 'DESC']],
+      limit: 500,
+    }),
     customerIds.length
       ? ShopifyOrder.findAll({
         where: { customerId: { [Op.in]: customerIds } },
@@ -2025,23 +2079,37 @@ router.get('/invoices/sent', asyncHandler(async (req, res) => {
   if (req.staff?.role === 'accounts') {
     // Accounts rank invoices by payment activity, not by the row's updatedAt,
     // which an order sheet or production change also moves. The database cannot
-    // order by that, so the payment stamps alone are read for every invoice
-    // (small, with no images), ranked here, and only the top 100 loaded in full.
-    const stamps = await SentInvoice.findAll({
-      where,
-      attributes: ['id', 'createdAt', [db.sequelize.literal(`jsonb_build_object(
+    // order by that, so the payment stamps alone are read (small, with no
+    // images), ranked here, and only the top 100 loaded in full.
+    const stampAttributes = ['id', 'createdAt', 'updatedAt', [db.sequelize.literal(`jsonb_build_object(
         'paymentUpdatedAt', "SentInvoice"."payload"->'paymentUpdatedAt',
         'clarifiedAt', "SentInvoice"."payload"->'clarifiedAt',
         'accountApprovedAt', "SentInvoice"."payload"->'accountApprovedAt',
         'paymentHistory', (SELECT jsonb_agg(jsonb_build_object('recordedAt', e->'recordedAt', 'reviewedAt', e->'reviewedAt', 'clarifiedAt', e->'clarifiedAt'))
-          FROM jsonb_array_elements(CASE WHEN jsonb_typeof("SentInvoice"."payload"->'paymentHistory') = 'array' THEN "SentInvoice"."payload"->'paymentHistory' ELSE '[]'::jsonb END) e))`), 'stamps']],
+          FROM jsonb_array_elements(CASE WHEN jsonb_typeof("SentInvoice"."payload"->'paymentHistory') = 'array' THEN "SentInvoice"."payload"->'paymentHistory' ELSE '[]'::jsonb END) e))`), 'stamps']];
+    const rankTop = (stamps) => stamps
+      .map((row) => ({ id: row.id, at: paymentActivityAt(row.createdAt, row.stamps || {}).getTime(), created: new Date(row.createdAt).getTime() }))
+      .sort((a, b) => (b.at - a.at) || (b.created - a.created));
+
+    // An invoice's last payment activity can never be later than the moment its
+    // row was last saved, so the most recently saved few hundred hold the top
+    // 100 unless the 100th of them is no later than where that few hundred stops.
+    // Only then is every invoice's record read, as it always was.
+    const CANDIDATES = 300;
+    const recent = await SentInvoice.findAll({
+      where,
+      attributes: stampAttributes,
+      order: [['updatedAt', 'DESC'], ['createdAt', 'DESC']],
+      limit: CANDIDATES,
       raw: true,
     });
-    const rankedIds = stamps
-      .map((row) => ({ id: row.id, at: paymentActivityAt(row.createdAt, row.stamps || {}).getTime(), created: new Date(row.createdAt).getTime() }))
-      .sort((a, b) => (b.at - a.at) || (b.created - a.created))
-      .slice(0, 100)
-      .map((row) => row.id);
+    let ranked = rankTop(recent);
+    const everyInvoiceSeen = recent.length < CANDIDATES;
+    const cutoff = recent.length ? new Date(recent[recent.length - 1].updatedAt).getTime() : 0;
+    if (!everyInvoiceSeen && !(ranked[99] && ranked[99].at > cutoff)) {
+      ranked = rankTop(await SentInvoice.findAll({ where, attributes: stampAttributes, raw: true }));
+    }
+    const rankedIds = ranked.slice(0, 100).map((row) => row.id);
     const full = await SentInvoice.findAll({ where: { id: rankedIds } });
     const position = new Map(rankedIds.map((id, index) => [id, index]));
     rows = full.sort((a, b) => position.get(a.id) - position.get(b.id));
@@ -2262,7 +2330,7 @@ router.post('/invoices/send-email', asyncHandler(async (req, res) => {
   payload.amountReceived = ledger.paid;
 
   // `payments` is only for drawing a document; it is not part of the record.
-  const { payments: _drawn, ...storablePayload } = payload;
+  const { payments: _drawn, deliveryDate: _drawnDelivery, ...storablePayload } = payload;
   const html = createTwifInvoiceHtml({ ...payload, amountReceived: ledger.paid, payments: ledger.history });
   const invoiceRecord = {
     invoiceNumber: payload.invoiceNumber,
@@ -2347,7 +2415,7 @@ router.post('/invoices/send-email', asyncHandler(async (req, res) => {
     });
     // Drawn from what is on file, so a payment added since is on the document.
     const onFile = { ...invoiceRecord.payload, amountReceived: invoiceRecord.payload.paid ?? invoiceRecord.payload.amountReceived ?? 0 };
-    emailHtml = createTwifInvoiceHtml({ ...onFile, payments: invoiceRecord.payload.paymentHistory });
+    emailHtml = createTwifInvoiceHtml({ ...onFile, deliveryDate: onFile.orderSheet?.delivery || '', payments: invoiceRecord.payload.paymentHistory });
     emailText = plainTextInvoice(onFile);
   }
 
@@ -2806,7 +2874,7 @@ router.get('/track/:token', asyncHandler(async (req, res) => {
           quantity: Number(line.quantity || 1),
         })),
         pieces: Number(orderSheet.pieces || totalPieces || 1),
-        deliveryDate: orderSheet.delivery || payload.dueDate || '',
+        deliveryDate: orderSheet.delivery || '',
         status: customerTrackingStatus(orderSheet.status),
         fabric: orderSheet.fabric || '',
         measurementsAdded: Boolean(orderSheet.measurements),
@@ -2846,7 +2914,7 @@ router.get('/track/:token/profile', asyncHandler(async (req, res) => {
       balanceDue: Number(payload.balanceDue || 0),
       paymentStatus: paymentStatusLabel(invoice.paymentStatus),
       orderStatus: customerTrackingStatus(payload.orderSheet?.status || invoice.orderStatus),
-      deliveryDate: payload.orderSheet?.delivery || payload.dueDate || null,
+      deliveryDate: payload.orderSheet?.delivery || null,
       tailor: payload.orderSheet?.tailor || 'To be assigned',
       fabric: payload.orderSheet?.fabric || 'To be confirmed',
       styleImages: Array.isArray(payload.orderSheet?.styleImages) ? payload.orderSheet.styleImages : [],
@@ -2901,6 +2969,12 @@ router.post('/tracking/order-sheet', asyncHandler(async (req, res) => {
       return res.status(400).json({ success: false, message: `Complete the required department details: ${incompleteDetails}` });
     }
   }
+
+  // The same for fabric: asking the Inventory Manager to provide it means
+  // saying what is wanted, and the customer's own fabric is recorded with how
+  // much of it they brought.
+  const fabricProblem = fabricBlockReason(orderSheet);
+  if (fabricProblem) return res.status(400).json({ success: false, message: fabricProblem });
 
   const payload = invoice.payload || {};
   const resolvedToken = payload.trackingToken || token || trackingTokenFromUrl(payload.trackingUrl) || trackingToken();
@@ -2992,6 +3066,21 @@ const departmentBlockReason = (orderSheet) => {
         problems.push(`${label} (${departmentLabel}) is missing: ${missing.map((key) => labels[key] || key).join(', ')}`);
       }
     });
+  });
+  return problems.length ? problems.join('; ') : null;
+};
+
+const fabricBlockReason = (orderSheet) => {
+  const items = Array.isArray(orderSheet.items) ? orderSheet.items : [];
+  const problems = [];
+  items.forEach((item, index) => {
+    const label = item.item || `Item ${index + 1}`;
+    if (item.fabricRequirement && !String(item.fabricRequirement.details || '').trim()) {
+      problems.push(`${label}: say what fabric the Inventory Manager should provide`);
+    }
+    const unmeasured = (Array.isArray(item.fabrics) ? item.fabrics : [])
+      .some((entry) => entry?.clientSupplied && !entry.privateSupplied && !(Number(entry.quantity) > 0));
+    if (unmeasured) problems.push(`${label}: enter the quantity of fabric the client is supplying`);
   });
   return problems.length ? problems.join('; ') : null;
 };
@@ -3093,9 +3182,10 @@ const productionAssignmentChanged = (before, after) => (
   JSON.stringify(productionAssignmentSnapshot(before)) !== JSON.stringify(productionAssignmentSnapshot(after))
 );
 
-// Whether a tailor may mark a job Ready. The client has asked for this to rest
-// with the Production Manager for now.
-const TAILOR_MAY_MARK_READY = false;
+// Whether a tailor may mark their own department Ready. This only ever records
+// that tailor's department; the order as a whole becomes Ready when the
+// Production Manager confirms it, and no tailor's action can do that.
+const TAILOR_MAY_MARK_READY = true;
 
 router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
   const invoice = await findSentInvoiceByTrackingToken(req.params.token);
@@ -3134,13 +3224,18 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
   // sends — would be applied wholesale by the merge below.
   const TAILOR_ALLOWED_STATUSES = TAILOR_MAY_MARK_READY ? ['In Progress', 'Ready'] : ['In Progress'];
   const isTailorOnly = isAssignedTailor && !isPrivilegedEditor && !isProductionManager;
-  // Marking a job Ready is the Production Manager's. It is switched off here,
-  // not removed, so it can be given back to tailors by flipping the one flag.
+  // Marking a department Ready can be switched off here by flipping the one flag.
   if (isTailorOnly && req.body?.status === 'Ready' && !TAILOR_MAY_MARK_READY) {
     return res.status(403).json({
       success: false,
       message: 'Only the Production Manager can mark a job as Ready',
     });
+  }
+  // Once the Production Manager has confirmed the order there is nothing left
+  // for a tailor to mark.
+  if (isTailorOnly && req.body?.status === 'Ready'
+      && ['Ready', 'Ready for Collection', 'Completed'].includes(previousOrderSheet.status)) {
+    return res.status(409).json({ success: false, message: 'This order has already been confirmed as ready' });
   }
   if (isTailorOnly && !TAILOR_ALLOWED_STATUSES.includes(req.body?.status)) {
     return res.status(400).json({
@@ -3158,6 +3253,8 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
     if (incompleteDetails) {
       return res.status(400).json({ success: false, message: `Complete the required department details: ${incompleteDetails}` });
     }
+    const fabricProblem = fabricBlockReason({ items: req.body.items });
+    if (fabricProblem) return res.status(400).json({ success: false, message: fabricProblem });
   }
 
   // A Production Manager legitimately needs broad access here — fabric,
@@ -3175,23 +3272,48 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
     'measurements', 'measurementDetails', 'fitNote', 'note', 'orderNote',
   ];
   // A tailor only finishes their own department's work on the item(s) they
-  // were assigned — the order as a whole isn't ready for the customer until
-  // every assigned department is, even once this one is. On a sheet with
-  // real per-item departments, marking Ready records just this tailor's
-  // department as done and only promotes the whole sheet to Ready once
-  // nothing else is outstanding. A legacy sheet with no real items array has
-  // nothing to scope this to, so it keeps the old whole-sheet behaviour.
+  // were assigned. Marking Ready records just that department as done, with
+  // the moment it happened, so each tailor's turnaround stands on its own. It
+  // never changes the status of the order: that is the Production Manager's
+  // confirmation, whatever the other departments have done.
+  const markedReadyAt = new Date().toISOString();
+  const markDepartments = (holder, departments) => {
+    const fresh = departments.filter((department) => !holder.departmentReady?.[department]);
+    return {
+      ...holder,
+      departmentReady: { ...(holder.departmentReady || {}), ...Object.fromEntries(departments.map((department) => [department, true])) },
+      // Stamped once, by the server, when the department first becomes ready.
+      departmentReadyAt: { ...(holder.departmentReadyAt || {}), ...Object.fromEntries(fresh.map((department) => [department, markedReadyAt])) },
+      departmentReadyBy: { ...(holder.departmentReadyBy || {}), ...Object.fromEntries(fresh.map((department) => [department, req.staff.displayName])) },
+    };
+  };
   let departmentReadyItems = null;
-  if (isTailorOnly && req.body.status === 'Ready'
-      && Array.isArray(previousOrderSheet.items) && previousOrderSheet.items.length) {
+  let departmentReadySheet = null;
+  let departmentsJustReady = [];
+  if (isTailorOnly && req.body.status === 'Ready') {
     const myDepartments = tailorDepartmentsOf(req.staff);
-    departmentReadyItems = previousOrderSheet.items.map((item) => {
-      const ownedDepartments = Array.isArray(item.departments)
-        ? item.departments.filter((department) => myDepartments.includes(department)) : [];
-      const owns = ownedDepartments.length && Array.isArray(item.tailors) && item.tailors.includes(req.staff.displayName);
-      if (!owns) return item;
-      return { ...item, departmentReady: { ...(item.departmentReady || {}), ...Object.fromEntries(ownedDepartments.map((department) => [department, true])) } };
-    });
+    if (Array.isArray(previousOrderSheet.items) && previousOrderSheet.items.length) {
+      departmentReadyItems = previousOrderSheet.items.map((item) => {
+        const ownedDepartments = Array.isArray(item.departments)
+          ? item.departments.filter((department) => myDepartments.includes(department)) : [];
+        const owns = ownedDepartments.length && Array.isArray(item.tailors) && item.tailors.includes(req.staff.displayName);
+        if (!owns) return item;
+        departmentsJustReady.push(...ownedDepartments
+          .filter((department) => !item.departmentReady?.[department])
+          .map((department) => ({ department, item: item.item || 'an item' })));
+        return markDepartments(item, ownedDepartments);
+      });
+    } else {
+      // A sheet from before items were kept has nothing to scope this to, so
+      // the department is recorded on the sheet itself.
+      const sheetDepartments = Array.isArray(previousOrderSheet.departments)
+        ? previousOrderSheet.departments.filter((department) => myDepartments.includes(department)) : [];
+      const owned = sheetDepartments.length ? sheetDepartments : myDepartments;
+      departmentsJustReady = owned
+        .filter((department) => !previousOrderSheet.departmentReady?.[department])
+        .map((department) => ({ department, item: previousOrderSheet.item || 'an item' }));
+      departmentReadySheet = markDepartments(previousOrderSheet, owned);
+    }
   }
   const allDepartmentsReady = (items) => items.every((item) => (
     !Array.isArray(item.departments) || !item.departments.length
@@ -3200,14 +3322,42 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
 
   const incomingChanges = isTailorOnly
     ? (departmentReadyItems
-      ? { items: departmentReadyItems, status: allDepartmentsReady(departmentReadyItems) ? 'Ready' : previousOrderSheet.status }
-      : { status: req.body.status })
+      ? { items: departmentReadyItems }
+      : (departmentReadySheet
+        ? {
+          departmentReady: departmentReadySheet.departmentReady,
+          departmentReadyAt: departmentReadySheet.departmentReadyAt,
+          departmentReadyBy: departmentReadySheet.departmentReadyBy,
+        }
+        : { status: req.body.status }))
     : (isPrivilegedEditor
       ? req.body
       : Object.fromEntries(Object.entries(req.body || {}).filter(([key]) => !INVOICE_OWNED_FIELDS.includes(key))));
 
   // previousOrderSheet keeps any archive state, since it is no longer overwritable here.
   const proposedOrderSheet = { ...previousOrderSheet, ...withoutArchiveFields(incomingChanges) };
+  // Which departments are ready, and when, is recorded by the server when a
+  // tailor marks them, and by nothing else. A production or store save echoes
+  // the whole sheet back from whatever copy it last loaded, so without this a
+  // stale copy would quietly un-mark a department a tailor had just finished.
+  if (!isTailorOnly) {
+    const READINESS_FIELDS = ['departmentReady', 'departmentReadyAt', 'departmentReadyBy'];
+    for (const field of READINESS_FIELDS) {
+      if (previousOrderSheet[field] !== undefined) proposedOrderSheet[field] = previousOrderSheet[field];
+      else delete proposedOrderSheet[field];
+    }
+    if (Array.isArray(proposedOrderSheet.items)) {
+      const before = Array.isArray(previousOrderSheet.items) ? previousOrderSheet.items : [];
+      proposedOrderSheet.items = proposedOrderSheet.items.map((item, index) => {
+        const next = { ...item };
+        for (const field of READINESS_FIELDS) {
+          if (before[index]?.[field] !== undefined) next[field] = before[index][field];
+          else delete next[field];
+        }
+        return next;
+      });
+    }
+  }
   if (PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(previousOrderSheet.status)
       && productionAssignmentChanged(previousOrderSheet, proposedOrderSheet)) {
     return res.status(409).json({
@@ -3322,21 +3472,18 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
       `${invoice.invoiceNumber} for ${invoice.customerName} was marked ready.`,
       { invoiceNumber: invoice.invoiceNumber, event: 'order_ready' }
     );
-  } else if (departmentReadyItems) {
-    // The order as a whole isn't ready yet — only this tailor's department
-    // is — so whoever's tracking the job hears exactly that, not something
-    // implying the customer's whole order just became ready.
-    const myDepartments = tailorDepartmentsOf(req.staff);
-    const finished = departmentReadyItems.flatMap((item, index) => myDepartments
-      .filter((department) => item.departmentReady?.[department] && previousOrderSheet.items[index]?.departmentReady?.[department] !== true)
-      .map((department) => ({ department, item: item.item || 'an item' })));
-    if (finished.length) {
-      await notifyRoles(
-        ['store_manager', 'production_manager', 'owner', 'admin'],
-        `${req.staff.displayName} finished ${finished.map(({ department, item }) => `${department} on ${item}`).join(', ')} for ${invoice.invoiceNumber} — other departments are still outstanding.`,
-        { invoiceNumber: invoice.invoiceNumber, event: 'department_ready', departments: [...new Set(finished.map(({ department }) => department))] }
-      );
-    }
+  } else if (departmentsJustReady.length) {
+    // The order as a whole isn't ready until the Production Manager says so, so
+    // whoever is tracking the job hears exactly that, not something implying the
+    // customer's whole order just became ready.
+    const everyDepartmentReady = departmentReadyItems
+      ? allDepartmentsReady(departmentReadyItems)
+      : false;
+    await notifyRoles(
+      ['store_manager', 'production_manager', 'owner', 'admin'],
+      `${req.staff.displayName} finished ${departmentsJustReady.map(({ department, item }) => `${department} on ${item}`).join(', ')} for ${invoice.invoiceNumber} — ${everyDepartmentReady ? 'every department is now ready for the Production Manager to confirm the order' : 'other departments are still outstanding'}.`,
+      { invoiceNumber: invoice.invoiceNumber, event: 'department_ready', departments: [...new Set(departmentsJustReady.map(({ department }) => department))] }
+    );
   }
 
   res.json({
@@ -3368,7 +3515,7 @@ router.patch('/invoices/:invoiceNumber', requireRole('owner', 'admin', 'store_ma
     });
   }
 
-  const { items, notes, customerName, customerPhone, customerEmail, store, dueDate, removePaymentEvidenceAt, addPaymentEvidence, clarification } = req.body;
+  const { items, notes, customerName, customerPhone, customerEmail, store, removePaymentEvidenceAt, addPaymentEvidence, clarification } = req.body;
   const cleanClarification = String(clarification || '').trim();
   if (isFlaggedClarification && !cleanClarification) {
     return res.status(400).json({ success: false, message: 'Explain the clarification before returning this invoice to Accounts.' });
@@ -3487,7 +3634,6 @@ router.patch('/invoices/:invoiceNumber', requireRole('owner', 'admin', 'store_ma
     invoiceDiscountAmount,
     balanceDue: nextTotal,
     ...(notes !== undefined ? { notes } : {}),
-    ...(dueDate !== undefined ? { dueDate } : {}),
     ...(changingEvidence ? { paymentEvidence: nextEvidence } : {}),
     ...(isFlaggedClarification ? {
       accountApprovalStatus: 'Pending Accounts',
@@ -3906,6 +4052,14 @@ router.patch('/jobs/:invoiceNumber/assignments', requireRole('production_manager
       ...items[index],
       tailors: names,
       ...(entry.tailorDueDate !== undefined ? { tailorDueDate: entry.tailorDueDate } : {}),
+      // A date for each department, so every tailor on a garment keeps a
+      // deadline of their own. Only the garment's own departments, and only
+      // real dates, are kept; there is no limit tied to the delivery date.
+      ...(entry.tailorDueDates && typeof entry.tailorDueDates === 'object' && !Array.isArray(entry.tailorDueDates) ? {
+        tailorDueDates: Object.fromEntries(Object.entries(entry.tailorDueDates)
+          .filter(([department, date]) => (Array.isArray(items[index].departments) ? items[index].departments : []).includes(department)
+            && /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')))),
+      } : {}),
       ...(Array.isArray(entry.fabrics) ? { fabrics: entry.fabrics } : {}),
     };
   }
@@ -3940,7 +4094,7 @@ router.patch('/jobs/:invoiceNumber/assignments', requireRole('production_manager
     tailors: everyone,
     // Each item carries its own due date; the order-level one is the earliest
     // of them, for the board and any older reader of the single field.
-    tailorDueDate: items.map((item) => item.tailorDueDate).filter(Boolean).sort()[0] || sheet.tailorDueDate || '',
+    tailorDueDate: items.flatMap((item) => [item.tailorDueDate, ...Object.values(item.tailorDueDates || {})]).filter(Boolean).sort()[0] || sheet.tailorDueDate || '',
     // Taking the last tailor off puts the order back to waiting for one, so
     // it reads "Ready to Assign" again and the store can still edit it.
     status: everyone.length && sheet.status === 'Order Sheet Confirmed'
@@ -4140,7 +4294,6 @@ router.post('/order-sheets/without-invoice', requireRole('owner', 'admin'), asyn
       paymentStatus: 'fully_paid',
       paymentMethod: '',
       invoiceDate: now,
-      dueDate: now,
       notes: [],
       trackingToken: token,
       trackingUrl: trackingUrlForToken(token),
@@ -4537,6 +4690,38 @@ router.patch('/inventory-edit-requests/:id/review', requireRole('owner', 'admin'
 // fabric still works: it arrives as a list of one.
 // Releasing stock is the approval, so it is Inventory's (or the Owner's and
 // Admin's) to give — Production asks, it does not release.
+// Takes an allocation back: the stock it used goes home (to the place it was
+// taken from) and its records are removed, all inside the caller's transaction
+// so a failure later in the same request undoes it. Records are read from the
+// allocation table, or from the sheet when an older allocation has none.
+const returnAllocatedFabric = async ({ invoice, orderSheet, targetItem, itemIndex, transaction }) => {
+  const rows = await InventoryAllocation.findAll({
+    where: { invoiceNumber: invoice.invoiceNumber, itemIndex: targetItem ? itemIndex : null },
+    transaction,
+  });
+  const recorded = (targetItem ? targetItem.fabricAllocations : orderSheet.fabricAllocations) || [];
+  const returns = (rows.length
+    ? rows.map((row) => ({ fabricId: row.fabricId, amount: Number(row.quantity), store: row.store }))
+    : recorded.map((line) => ({ fabricId: line.fabricId, amount: Number(line.quantity), store: line.store })))
+    .filter((line) => line.fabricId && Number.isFinite(line.amount) && line.amount > 0);
+
+  const restored = [];
+  for (const line of returns) {
+    const fabric = await Fabric.findByPk(line.fabricId, { transaction, lock: transaction.LOCK.UPDATE });
+    // A fabric deleted since cannot take stock back; the records still go.
+    if (!fabric) continue;
+    const balances = fabric.stockByStore || {};
+    const hasStoreBalances = Object.keys(balances).length > 0;
+    await fabric.update({
+      quantity: inventoryDecimal(Number(fabric.quantity || 0) + line.amount),
+      ...(hasStoreBalances && line.store ? { stockByStore: { ...balances, [line.store]: inventoryDecimal(Number(balances[line.store] || 0) + line.amount) } } : {}),
+    }, { transaction });
+    restored.push({ fabricId: fabric.id, name: fabric.name, unit: fabric.unit, quantity: line.amount });
+  }
+  if (rows.length) await InventoryAllocation.destroy({ where: { id: rows.map((row) => row.id) }, transaction });
+  return restored;
+};
+
 // What the allocation record says until Production names a tailor for the
 // garment; it is replaced then (see the assignment route).
 const NO_TAILOR_YET = 'Not assigned yet';
@@ -4553,6 +4738,12 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
   // a legacy sheet with no real `items` array is allocated.
   const itemIndex = Number.isInteger(req.body.itemIndex) ? req.body.itemIndex : null;
   const itemName = req.body.itemName ? String(req.body.itemName).trim() : null;
+  // Replacing fabric already released is for the Owner and Admin only, whoever
+  // released it. Inventory cannot overwrite its own release this way.
+  const overriding = req.body.override === true;
+  if (overriding && !['owner', 'admin'].includes(req.staff?.role)) {
+    return res.status(403).json({ success: false, message: 'Only the Owner or Admin can replace fabric that has been released' });
+  }
 
   // Either the list, or the single fabric the older callers send.
   const requested = Array.isArray(req.body.fabrics) && req.body.fabrics.length
@@ -4561,7 +4752,7 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
 
   const lines = requested
     .filter((line) => line?.fabricId)
-    .map((line) => ({ fabricId: line.fabricId, amount: inventoryDecimal(line.quantity), fromStore: line.fromStore ? String(line.fromStore).trim().toLowerCase() : '' }));
+    .map((line) => ({ fabricId: line.fabricId, amount: inventoryDecimal(line.quantity), fromStore: line.fromStore ? String(line.fromStore).trim().toLowerCase() : '', departmentKey: line.departmentKey ? String(line.departmentKey) : '' }));
 
   if (!token || !lines.length
     || lines.some((line) => !Number.isFinite(line.amount) || line.amount <= 0)) {
@@ -4573,10 +4764,10 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
 
   // The same fabric twice on one order is one deduction, not two.
   const merged = [...lines.reduce((totals, line) => {
-    const seen = totals.get(line.fabricId) || { amount: 0, fromStore: '' };
-    totals.set(line.fabricId, { amount: seen.amount + line.amount, fromStore: seen.fromStore || line.fromStore });
+    const seen = totals.get(line.fabricId) || { amount: 0, fromStore: '', departmentKey: '' };
+    totals.set(line.fabricId, { amount: seen.amount + line.amount, fromStore: seen.fromStore || line.fromStore, departmentKey: seen.departmentKey || line.departmentKey });
     return totals;
-  }, new Map())].map(([fabricId, { amount, fromStore }]) => ({ fabricId, amount: inventoryDecimal(amount), fromStore }));
+  }, new Map())].map(([fabricId, { amount, fromStore, departmentKey }]) => ({ fabricId, amount: inventoryDecimal(amount), fromStore, departmentKey }));
 
   const sourceInvoice = await findSentInvoiceByTrackingToken(token);
   if (!sourceInvoice) {
@@ -4584,6 +4775,7 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
   }
 
   let allocationResult;
+  let returned = [];
   await db.sequelize.transaction(async (transaction) => {
     const invoice = await SentInvoice.findByPk(sourceInvoice.id, { transaction, lock: transaction.LOCK.UPDATE });
     const payload = invoice.payload || {};
@@ -4597,10 +4789,16 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
     const targetItem = items && itemIndex !== null ? items[itemIndex] : null;
 
     const alreadyAllocated = targetItem ? targetItem.fabricAllocated : orderSheet.fabricAllocated;
-    if (alreadyAllocated) {
+    if (alreadyAllocated && !overriding) {
       const error = new Error(`Fabric has already been allocated to ${targetItem ? (itemName || 'this item') : 'this order'}`);
       error.status = 409;
       throw error;
+    }
+    // Replacing a wrong allocation: the old stock goes back first, in this
+    // same transaction, so the checks below see it as available again and a
+    // refusal below puts everything back as it was.
+    if (alreadyAllocated) {
+      returned = await returnAllocatedFabric({ invoice, orderSheet, targetItem, itemIndex, transaction });
     }
 
     // Every fabric is read and checked before any of them is deducted, so a
@@ -4677,6 +4875,22 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
       fabricUnit: first.fabric.unit,
       fabricAllocated: true,
       fabricAllocatedAt: new Date().toISOString(),
+      // A replacement is also the new selection on the garment, so the job
+      // shows the fabric that was actually taken. Customer-supplied lines stay.
+      ...(overriding && targetItem ? {
+        fabrics: [
+          ...(targetItem.fabrics || []).filter((entry) => entry.clientSupplied),
+          ...fabrics.map((entry, position) => ({
+            fabricId: entry.fabric.id,
+            name: entry.fabric.name,
+            unit: entry.fabric.unit,
+            quantity: entry.amount,
+            ...(merged[position]?.departmentKey ? { departmentKey: merged[position].departmentKey } : {}),
+          })),
+        ],
+        fabricOverriddenBy: req.staff?.displayName || '',
+        fabricOverriddenAt: new Date().toISOString(),
+      } : {}),
       ...(targetItem?.fabricRequest ? {
         fabricRequest: { ...targetItem.fabricRequest, status: 'Approved', approvedBy: req.staff?.displayName || '', approvedAt: new Date().toISOString() },
       } : {}),
@@ -4698,6 +4912,7 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
           entry.fabricAllocated || !(entry.fabrics || []).some((fabric) => fabric.fabricId || fabric.clientSupplied)
         )),
         fabricAllocations: nextItems.flatMap((entry) => entry.fabricAllocations || []),
+        ...(overriding ? { fabrics: nextItems.flatMap((entry) => entry.fabrics || []) } : {}),
         ...(() => {
           const withFabric = nextItems.find((entry) => entry.fabric);
           return withFabric ? {
@@ -4732,11 +4947,87 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
 
   await notifyRoles(
     ['inventory_manager'],
-    `${allocationResult.allocated.map((line) => `${line.quantity} ${line.unit} of ${line.name}`).join(', ')} was allocated to ${sourceInvoice.invoiceNumber}.`,
+    returned.length
+      ? `${req.staff?.displayName || 'The Owner'} replaced the fabric on ${sourceInvoice.invoiceNumber}: ${returned.map((line) => `${line.quantity} ${line.unit} of ${line.name}`).join(', ')} went back to stock and ${allocationResult.allocated.map((line) => `${line.quantity} ${line.unit} of ${line.name}`).join(', ')} was allocated.`
+      : `${allocationResult.allocated.map((line) => `${line.quantity} ${line.unit} of ${line.name}`).join(', ')} was allocated to ${sourceInvoice.invoiceNumber}.`,
     { invoiceNumber: sourceInvoice.invoiceNumber, event: 'fabric_allocated' }
   );
 
-  res.json({ success: true, data: allocationResult });
+  res.json({ success: true, data: { ...allocationResult, returned } });
+}));
+
+// The Owner or Admin takes a garment's released fabric back out of the job —
+// whoever released it. The stock returns to where it was taken from, the
+// allocation records go, and the garment is left with no fabric chosen so
+// Production picks again (and Inventory approves again). Nothing changes once
+// the order is completed.
+router.post('/fabrics/allocate/release', requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+  const { trackingToken: token } = req.body;
+  const itemIndex = Number.isInteger(req.body.itemIndex) ? req.body.itemIndex : null;
+  if (!token) return res.status(400).json({ success: false, message: 'Say which order the fabric is on' });
+  const sourceInvoice = await findSentInvoiceByTrackingToken(token);
+  if (!sourceInvoice) return res.status(404).json({ success: false, message: 'Production order sheet not found' });
+
+  let outcome;
+  await db.sequelize.transaction(async (transaction) => {
+    const invoice = await SentInvoice.findByPk(sourceInvoice.id, { transaction, lock: transaction.LOCK.UPDATE });
+    const payload = invoice.payload || {};
+    const orderSheet = payload.orderSheet || {};
+    if (PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(orderSheet.status)) {
+      const error = new Error('Fabric allocation is locked once the order is completed');
+      error.status = 409;
+      throw error;
+    }
+    const items = Array.isArray(orderSheet.items) ? orderSheet.items : null;
+    const targetItem = items && itemIndex !== null ? items[itemIndex] : null;
+    if (items && itemIndex !== null && !targetItem) {
+      const error = new Error(`There is no item ${itemIndex + 1} on this order`);
+      error.status = 400;
+      throw error;
+    }
+    if (!(targetItem ? targetItem.fabricAllocated : orderSheet.fabricAllocated)) {
+      const error = new Error('No fabric has been allocated here');
+      error.status = 409;
+      throw error;
+    }
+    const restored = await returnAllocatedFabric({ invoice, orderSheet, targetItem, itemIndex, transaction });
+
+    // Everything that says fabric was chosen or released is cleared.
+    const cleared = (entry) => {
+      const { fabricAllocatedAt, fabricRequest, fabricConfirmed, fabricOverriddenBy, fabricOverriddenAt, ...rest } = entry;
+      return { ...rest, fabrics: [], fabric: '', fabricId: '', fabricUnit: '', fabricUsage: '', fabricAllocations: [], fabricAllocated: false };
+    };
+    let nextOrderSheet;
+    if (targetItem) {
+      const nextItems = items.map((entry, index) => (index === itemIndex ? cleared(entry) : entry));
+      const withFabric = nextItems.find((entry) => entry.fabric);
+      nextOrderSheet = {
+        ...orderSheet,
+        items: nextItems,
+        fabrics: nextItems.flatMap((entry) => entry.fabrics || []),
+        fabricAllocations: nextItems.flatMap((entry) => entry.fabricAllocations || []),
+        // Still true only while some garment really holds released fabric.
+        fabricAllocated: nextItems.some((entry) => entry.fabricAllocated),
+        fabric: withFabric?.fabric || '',
+        fabricId: withFabric?.fabricId || '',
+        fabricUsage: withFabric?.fabricUsage || '',
+        fabricUnit: withFabric?.fabricUnit || '',
+        updatedAt: new Date().toISOString(),
+      };
+    } else {
+      nextOrderSheet = { ...cleared(orderSheet), updatedAt: new Date().toISOString() };
+    }
+    await invoice.update({ payload: { ...payload, orderSheet: nextOrderSheet } }, { transaction });
+    outcome = { orderSheet: nextOrderSheet, restored, itemName: targetItem?.item || '' };
+  });
+
+  const what = outcome.restored.map((line) => `${line.quantity} ${line.unit} of ${line.name}`).join(', ');
+  await notifyRoles(
+    ['inventory_manager', 'production_manager'],
+    `${req.staff?.displayName || 'The Owner'} removed the fabric from ${outcome.itemName || sourceInvoice.invoiceNumber} on ${sourceInvoice.invoiceNumber}${what ? `; ${what} went back to stock` : ''}.`,
+    { invoiceNumber: sourceInvoice.invoiceNumber, event: 'fabric_released' }
+  );
+  res.json({ success: true, data: outcome });
 }));
 
 const notificationsForTailor = async (items, staff, { deduplicate = false } = {}) => {
@@ -4745,7 +5036,20 @@ const notificationsForTailor = async (items, staff, { deduplicate = false } = {}
     .filter(Boolean))];
   const invoices = invoiceNumbers.length ? await SentInvoice.findAll({
     where: { invoiceNumber: { [Op.in]: invoiceNumbers } },
-    attributes: ['invoiceNumber', 'payload'],
+    // Only the parts of the order sheet that decide whether a tailor works on
+    // it. The whole payload carries photos and is far too heavy to fetch for
+    // every notification poll.
+    attributes: ['invoiceNumber', [db.sequelize.literal(`jsonb_build_object('orderSheet', jsonb_build_object(
+      'archivedAt', "SentInvoice"."payload"->'orderSheet'->'archivedAt',
+      'tailor', "SentInvoice"."payload"->'orderSheet'->'tailor',
+      'tailors', "SentInvoice"."payload"->'orderSheet'->'tailors',
+      'departments', "SentInvoice"."payload"->'orderSheet'->'departments',
+      'items', (
+        SELECT COALESCE(jsonb_agg(jsonb_build_object('tailors', line->'tailors', 'departments', line->'departments')), '[]'::jsonb)
+        FROM jsonb_array_elements(CASE WHEN jsonb_typeof("SentInvoice"."payload"->'orderSheet'->'items') = 'array'
+          THEN "SentInvoice"."payload"->'orderSheet'->'items' ELSE '[]'::jsonb END) AS line
+      )
+    ))`), 'payload']],
   }) : [];
   const invoicesByNumber = new Map(invoices.map((invoice) => [invoice.invoiceNumber, invoice]));
 
@@ -5130,11 +5434,18 @@ router.get('/tailor-targets', requireRole('owner', 'admin', 'production_manager'
     });
   }
   const bounds = tailorTargets.weekBounds(weekStart);
+  // Tailors with a target come first; those without one are grouped at the
+  // bottom. Within each group the order stays alphabetical (the query order).
+  const hasTarget = (row) => (Number(row.target) > 0 ? 0 : 1);
+  const sortedRows = rows
+    .map((row, position) => ({ row, position }))
+    .sort((a, b) => hasTarget(a.row) - hasTarget(b.row) || a.position - b.position)
+    .map(({ row }) => row);
   res.json({
     success: true,
     data: {
       week: { start: weekStart, end: bounds.end.toISOString(), current: weekStart === currentWeek },
-      tailors: rows,
+      tailors: sortedRows,
     },
   });
 }));
@@ -5161,6 +5472,68 @@ router.get('/tailor-targets/me', requireRole('tailor'), asyncHandler(async (req,
   const jobs = await tailorTargets.finishedJobsSince(db, tailorTargets.weekBounds(tailorTargets.addWeeks(tailorTargets.weekStartOf(now), -(count + 8))).start);
   const weeks = await tailorWeeks(staff, count, jobs, now);
   res.json({ success: true, data: { tailor: { id: staff.id, name: staff.displayName, departments: departmentNamesFor(staff) }, weeks } });
+}));
+
+// What a tailor did in one week: the jobs counted in that week's figure, with the
+// order, the department they worked and when it was finished. Only their own.
+// The customer's delivery date is left out; it is not the tailor's to see.
+router.get('/tailor-targets/me/jobs', requireRole('tailor'), asyncHandler(async (req, res) => {
+  const now = new Date();
+  const currentWeek = tailorTargets.weekStartOf(now);
+  const asked = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.week || '')) ? tailorTargets.weekStartOf(new Date(`${req.query.week}T12:00:00Z`)) : currentWeek;
+  const weekStart = asked > currentWeek ? currentWeek : asked;
+  // A week, or any stretch of time (a month, a quarter, a year, a range they
+  // picked) read by the same rule: finished jobs by the day they were finished.
+  const rangeFrom = new Date(String(req.query.from || ''));
+  const rangeTo = new Date(String(req.query.to || ''));
+  const useRange = req.query.from && req.query.to && !Number.isNaN(rangeFrom.getTime()) && !Number.isNaN(rangeTo.getTime()) && rangeFrom <= rangeTo;
+  const bounds = useRange ? { start: rangeFrom, end: rangeTo } : tailorTargets.weekBounds(weekStart);
+  const name = req.staff.displayName;
+  const mine = tailorDepartmentsOf(req.staff);
+
+  await tailorTargets.ensureReadyDates(db);
+  const rows = await tailorTargets.jobsCompletedBy(db, name, bounds);
+  const jobs = rows.map((row) => {
+    const sheet = row.sheet || {};
+    const items = Array.isArray(row.items) ? row.items : [];
+    // A garment is theirs when they are named on it; a sheet that names no one
+    // per garment (an older one) shows all of them.
+    const named = items.filter((item) => Array.isArray(item.tailors) && item.tailors.includes(name));
+    const shown = named.length ? named : items;
+    const fabricNames = (list) => (Array.isArray(list) ? list : []).map((entry) => (entry?.clientSupplied ? (entry.privateSupplied ? 'Private supplied' : 'Client supplied') : entry?.name)).filter(Boolean);
+    const shape = (item) => {
+      const departments = Array.isArray(item.departments) ? item.departments : [];
+      const theirs = departments.filter((department) => mine.includes(department));
+      const worked = theirs.length ? theirs : departments;
+      return {
+        item: item.item || sheet.item || '',
+        pieces: item.pieces || 1,
+        departments: worked,
+        // The moment each of their departments was marked ready, by them.
+        departmentReadyAt: Object.fromEntries(worked.filter((department) => item.departmentReadyAt?.[department]).map((department) => [department, item.departmentReadyAt[department]])),
+        fabric: [...new Set(fabricNames(item.fabrics))].join(', ') || item.fabric || sheet.fabric || '',
+        designNotes: item.designNotes || '',
+        departmentNotes: Object.fromEntries(worked.filter((department) => item.departmentNotes?.[department]).map((department) => [department, item.departmentNotes[department]])),
+        departmentFields: Object.fromEntries(worked.filter((department) => item.departmentFields?.[department]).map((department) => [department, item.departmentFields[department]])),
+        // The date for the departments this tailor worked: their own where
+        // Production gave one, otherwise the garment's.
+        tailorDueDate: worked.map((department) => item.tailorDueDates?.[department] || item.tailorDueDate || '').filter(Boolean).sort()[0] || item.tailorDueDate || '',
+      };
+    };
+    const lines = shown.length ? shown.map(shape) : [shape({ ...sheet, departments: sheet.departments, tailorDueDate: sheet.tailorDueDate })];
+    return {
+      invoiceNumber: row.invoiceNumber,
+      customer: row.customerName,
+      store: row.store,
+      status: sheet.status,
+      completedAt: sheet.readyAt,
+      startedOn: sheet.createdAt || null,
+      dueDate: lines.map((line) => line.tailorDueDate).filter(Boolean).sort()[0] || sheet.tailorDueDate || '',
+      productionNote: sheet.productionNote || '',
+      items: lines,
+    };
+  });
+  res.json({ success: true, data: { week: { start: weekStart, end: bounds.end.toISOString(), current: weekStart === currentWeek }, range: { start: bounds.start.toISOString(), end: bounds.end.toISOString() }, jobs } });
 }));
 
 const FINISHED_SHEET_STATES = ['Ready', 'Ready for Collection', 'Completed'];
@@ -5217,6 +5590,34 @@ router.get('/reports/end-of-period', asyncHandler(async (req, res) => {
   ]);
 
   const totalInvoiced = invoices.reduce((sum, invoice) => sum + Number(invoice.total || 0), 0);
+  // Revenue is money received, not money invoiced: the payments Accounts have
+  // approved that were recorded in the period, whichever invoice they belong to
+  // and whenever that invoice was raised. Unpaid balances, payments awaiting
+  // review, flagged payments and payments on rejected invoices are not revenue. An older invoice with no itemised payments counts what it has paid
+  // on the day it was raised. The amounts are summed in the database so the
+  // payment evidence images are never loaded for a figure.
+  const [[revenueRow]] = await db.sequelize.query(
+    `SELECT COALESCE(SUM(amount), 0)::float AS total FROM (
+       SELECT CASE WHEN (e->>'amount') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (e->>'amount')::numeric ELSE 0 END AS amount
+       FROM "SentInvoices" s, jsonb_array_elements(s."payload"->'paymentHistory') e
+       WHERE jsonb_typeof(s."payload"->'paymentHistory') = 'array'
+         AND (e->>'recordedAt') ~ '^\\d{4}-\\d{2}-\\d{2}'
+         AND (e->>'recordedAt')::timestamptz BETWEEN :start AND :end
+         AND CASE WHEN (e->>'reviewStatus') IS NOT NULL THEN (e->>'reviewStatus') = 'Approved'
+                  ELSE (s."payload"->>'accountApprovalStatus') = 'Approved' END
+       UNION ALL
+       SELECT CASE WHEN paid ~ '^[0-9]+(\\.[0-9]+)?$' THEN paid::numeric ELSE 0 END
+       FROM (
+         SELECT COALESCE(s."payload"->>'paid', s."payload"->>'amountPaid', s."payload"->>'amountReceived') AS paid
+         FROM "SentInvoices" s
+         WHERE (jsonb_typeof(s."payload"->'paymentHistory') IS DISTINCT FROM 'array' OR jsonb_array_length(s."payload"->'paymentHistory') = 0)
+           AND s."createdAt" BETWEEN :start AND :end
+           AND (s."payload"->>'accountApprovalStatus') = 'Approved'
+       ) legacy
+     ) received`,
+    { replacements: { start: startDate, end: endDate } }
+  );
+  const totalRevenue = Number(revenueRow?.total || 0);
   const fullyPaid = invoices.filter((invoice) => invoice.paymentStatus === 'fully_paid');
   const partiallyPaid = invoices.filter((invoice) => invoice.paymentStatus === 'partial_paid');
   const approved = invoices.filter((invoice) => invoice.payload?.accountApprovalStatus === 'Approved');
@@ -5287,6 +5688,7 @@ router.get('/reports/end-of-period', asyncHandler(async (req, res) => {
         summary: {
           invoiceCount: invoices.length,
           totalInvoiced,
+          totalRevenue,
           fullyPaidCount: fullyPaid.length,
           partiallyPaidCount: partiallyPaid.length,
           approvedCount: approved.length,

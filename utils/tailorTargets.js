@@ -106,6 +106,35 @@ const finishedJobsSince = async (db, since) => {
   });
 };
 
+// The jobs behind one tailor's count for a week: every job finished in it that
+// the tailor was on, with what was recorded against each. This reads the same
+// rule `completedIn` counts by, so the list always adds up to the figure. The
+// style photographs and videos are left out in the database, not pulled across.
+const jobsCompletedBy = async (db, tailorName, bounds) => {
+  const [rows] = await db.sequelize.query(
+    `SELECT "invoiceNumber", "customerName", "store",
+            (("payload"->'orderSheet') - 'items' - 'styleImages' - 'styleVideos') AS "sheet",
+            (SELECT COALESCE(jsonb_agg(item - 'styleImages' - 'styleVideos'), '[]'::jsonb)
+               FROM jsonb_array_elements(CASE WHEN jsonb_typeof("payload"->'orderSheet'->'items') = 'array'
+                                              THEN "payload"->'orderSheet'->'items' ELSE '[]'::jsonb END) AS item) AS "items"
+       FROM "SentInvoices"
+      WHERE ("payload"->'orderSheet'->>'status') IN (:states)
+        AND ("payload"->>'archivedAt') IS NULL
+        AND ("payload"->'orderSheet'->>'archivedAt') IS NULL
+        AND ("payload"->'orderSheet'->>'readyAt')::timestamptz BETWEEN :start AND :end
+      ORDER BY ("payload"->'orderSheet'->>'readyAt')::timestamptz DESC`,
+    { replacements: { states: FINISHED_STATES, start: bounds.start, end: bounds.end } }
+  );
+  return rows.filter((row) => {
+    const sheet = row.sheet || {};
+    const names = new Set();
+    (Array.isArray(row.items) ? row.items : []).forEach((item) => (Array.isArray(item.tailors) ? item.tailors : []).forEach((name) => name && names.add(String(name))));
+    if (Array.isArray(sheet.tailors)) sheet.tailors.forEach((name) => name && names.add(String(name)));
+    if (sheet.tailor && sheet.tailor !== 'Unassigned') names.add(String(sheet.tailor));
+    return names.has(tailorName);
+  });
+};
+
 const completedIn = (jobs, tailorName, bounds) => jobs
   .filter((job) => job.tailors.has(tailorName) && job.readyAt >= bounds.start && job.readyAt <= bounds.end)
   .length;
@@ -159,6 +188,7 @@ module.exports = {
   targetForWeek,
   ensureReadyDates,
   finishedJobsSince,
+  jobsCompletedBy,
   completedIn,
   weekFigures,
   reviewFlag,

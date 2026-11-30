@@ -102,7 +102,8 @@ const createTwifInvoiceHtml = ({
   store = 'lekki',
   invoiceNumber,
   invoiceDate = new Date(),
-  dueDate = new Date(),
+  // The order sheet's delivery date, which does not exist until the sheet does.
+  deliveryDate = '',
   customer = {},
   items = [],
   subtotal,
@@ -209,11 +210,11 @@ const createTwifInvoiceHtml = ({
                     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:16px;">
                       <tr>
                         <td style="color:#999;font-size:11px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;text-align:left;">Date</td>
-                        <td style="color:#999;font-size:11px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;text-align:right;">Due Date</td>
+                        <td style="color:#999;font-size:11px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;text-align:right;">Delivery Date</td>
                       </tr>
                       <tr>
                         <td style="padding-top:6px;font-size:14px;font-weight:800;text-align:left;">${escapeHtml(formatDate(invoiceDate))}</td>
-                        <td style="padding-top:6px;font-size:14px;font-weight:800;text-align:right;">${escapeHtml(formatDate(dueDate))}</td>
+                        <td style="padding-top:6px;font-size:14px;font-weight:800;text-align:right;">${escapeHtml(deliveryDate ? formatDate(deliveryDate) : 'To be confirmed')}</td>
                       </tr>
                     </table>
                     <div style="display:inline-block;background:#171717;border-radius:6px;padding:14px 20px;text-align:center;">
