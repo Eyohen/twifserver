@@ -10,11 +10,17 @@ const {
   verifyWebhookHmac,
   buildAuthorizeUrl,
   exchangeCodeForToken,
+  fetchCustomersPage,
+  fetchOrdersPage,
+  registerWebhook,
+  describeShopifyError,
 } = require('../utils/shopifyClient');
 const {
   findOrCreateCustomerFromShopify,
   upsertShopifyOrderFromShopify,
   recordSyncEvent,
+  startImport,
+  importProgress,
 } = require('../services/shopifySync.service');
 
 const router = express.Router();
@@ -24,12 +30,47 @@ const SCOPES = 'read_customers,read_orders';
 
 const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
+// Where this server is reachable from outside, read from SHOPIFY_APP_URL. Only
+// the origin is used, so a pasted link with a path or query string after the
+// domain still works.
+const appOrigin = () => {
+  try { return new URL(String(process.env.SHOPIFY_APP_URL || '')).origin; } catch { return ''; }
+};
+
+const WEBHOOK_TOPICS = [
+  ['customers/create', '/api/oms/shopify/webhooks/customers'],
+  ['customers/update', '/api/oms/shopify/webhooks/customers'],
+  ['orders/create', '/api/oms/shopify/webhooks/orders'],
+  ['orders/updated', '/api/oms/shopify/webhooks/orders'],
+];
+
+// Subscribes the shop to the four events this server handles, so customers and
+// orders arrive as they happen. Each is reported on its own: one failing does
+// not stop the rest.
+const registerAllWebhooks = async ({ shop, accessToken }) => {
+  const origin = appOrigin();
+  const results = [];
+  for (const [topic, path] of WEBHOOK_TOPICS) {
+    try {
+      results.push(await registerWebhook({ shop, accessToken, topic, address: `${origin}${path}` }));
+    } catch (error) {
+      results.push({ topic, address: `${origin}${path}`, result: 'failed', message: describeShopifyError(error) });
+    }
+  }
+  return results;
+};
+
+const connectedStore = async () => {
+  const store = await ShopifyStore.findOne({ where: { shopDomain: process.env.SHOPIFY_SHOP_DOMAIN } });
+  if (!store || !store.accessTokenEncrypted) return null;
+  return { store, accessToken: Encryption.decryptApiKey(store.accessTokenEncrypted) };
+};
+
 router.get('/install', (req, res) => {
   const shop = process.env.SHOPIFY_SHOP_DOMAIN;
-  const appUrl = process.env.SHOPIFY_APP_URL;
   const clientId = process.env.SHOPIFY_CLIENT_ID;
 
-  if (!shop || !appUrl || !clientId || !process.env.ENCRYPTION_KEY) {
+  if (!shop || !appOrigin() || !clientId || !process.env.ENCRYPTION_KEY) {
     return res.status(500).json({
       success: false,
       message: 'SHOPIFY_SHOP_DOMAIN, SHOPIFY_APP_URL, SHOPIFY_CLIENT_ID and ENCRYPTION_KEY must be set to install.',
@@ -47,7 +88,7 @@ router.get('/install', (req, res) => {
     shop,
     clientId,
     scopes: SCOPES,
-    redirectUri: `${appUrl}/api/oms/shopify/callback`,
+    redirectUri: `${appOrigin()}/api/oms/shopify/callback`,
     state,
   });
   res.redirect(url);
@@ -84,7 +125,25 @@ router.get('/callback', asyncHandler(async (req, res) => {
   });
 
   res.clearCookie('shopify_oauth_state');
-  res.send('Shopify app installed. You can close this tab.');
+
+  // Subscribe to the events straight away, so nothing more has to be set up by
+  // hand in Shopify. What happened is shown, and also kept in the sync log.
+  const webhooks = await registerAllWebhooks({ shop, accessToken });
+  const failed = webhooks.filter((entry) => entry.result === 'failed');
+  try {
+    await recordSyncEvent({
+      type: 'webhooks',
+      shopifyId: null,
+      dedupeKey: `webhooks-${Date.now()}`,
+      result: failed.length ? 'error' : 'success',
+      errorMessage: failed.length ? failed.map((entry) => `${entry.topic}: ${entry.message}`).join(' ').slice(0, 500) : null,
+      payloadSummary: `Webhooks after install: ${webhooks.map((entry) => `${entry.topic} ${entry.result}`).join(', ')}`.slice(0, 500),
+    });
+  } catch (loggingError) {
+    console.error('Failed to record the webhook registration event:', loggingError);
+  }
+  const rows = webhooks.map((entry) => `<li>${entry.topic}: ${entry.result}${entry.message ? ` — ${entry.message}` : ''}</li>`).join('');
+  res.type('html').send(`<!doctype html><meta charset="utf-8"><title>Shopify connected</title><body style="font-family:system-ui;max-width:560px;margin:48px auto;padding:0 16px"><h2>Shopify is connected</h2><p>Customers and orders will now arrive as they happen.</p><ul>${rows}</ul><p>${failed.length ? 'Some webhooks could not be set up. Open Shopify Sync in the Owner section to try again.' : 'You can close this tab and open Shopify Sync to import what the store already holds.'}</p></body>`);
 }));
 
 const requireWebhookSignature = (req, res, next) => {
@@ -178,6 +237,42 @@ router.post('/webhooks/orders', requireWebhookSignature, asyncHandler(async (req
   res.status(200).send('ok');
 }));
 
+const requireConnection = async (res) => {
+  const connection = await connectedStore();
+  if (!connection) {
+    res.status(409).json({ success: false, message: 'Shopify is not connected yet. Use Connect Shopify first.' });
+    return null;
+  }
+  return connection;
+};
+
+// Brings across the customers and orders the store already holds.
+router.post('/import', requireStaff, requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+  const connection = await requireConnection(res);
+  if (!connection) return null;
+  const outcome = startImport({
+    shop: connection.store.shopDomain,
+    accessToken: connection.accessToken,
+    fetchCustomersPage,
+    fetchOrdersPage,
+    describeError: describeShopifyError,
+  });
+  return res.status(202).json({ success: true, data: { ...outcome, progress: importProgress() } });
+}));
+
+router.get('/import-status', requireStaff, requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+  res.json({ success: true, data: importProgress() });
+}));
+
+// Subscribes the shop to the events again, for when it was not done at install
+// or a subscription was removed in Shopify.
+router.post('/register-webhooks', requireStaff, requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+  const connection = await requireConnection(res);
+  if (!connection) return null;
+  const webhooks = await registerAllWebhooks({ shop: connection.store.shopDomain, accessToken: connection.accessToken });
+  return res.json({ success: true, data: { webhooks } });
+}));
+
 router.get('/sync-status', requireStaff, requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
   const [linkedCustomers, ordersSynced, lastEvent, recentEvents] = await Promise.all([
     Customer.count({ where: { shopifyCustomerId: { [db.Sequelize.Op.ne]: null } } }),
@@ -186,9 +281,23 @@ router.get('/sync-status', requireStaff, requireRole('owner', 'admin'), asyncHan
     ShopifySyncEvent.findAll({ order: [['createdAt', 'DESC']], limit: 50 }),
   ]);
 
+  const store = await ShopifyStore.findOne({ where: { shopDomain: process.env.SHOPIFY_SHOP_DOMAIN || '' } });
   res.json({
     success: true,
     data: {
+      // What is set up, so the page can say what is missing. Only whether a
+      // secret is present is reported, never the value.
+      setup: {
+        shopDomain: process.env.SHOPIFY_SHOP_DOMAIN || null,
+        appOrigin: appOrigin() || null,
+        hasClientId: Boolean(process.env.SHOPIFY_CLIENT_ID),
+        hasClientSecret: Boolean(process.env.SHOPIFY_CLIENT_SECRET),
+        hasEncryptionKey: Boolean(process.env.ENCRYPTION_KEY),
+        connected: Boolean(store && store.accessTokenEncrypted),
+        scopes: store?.scopes || '',
+        installedAt: store?.installedAt || null,
+        webhookAddresses: [...new Set(WEBHOOK_TOPICS.map(([, path]) => `${appOrigin()}${path}`))],
+      },
       linkedCustomers,
       ordersSynced,
       lastSyncAt: lastEvent?.createdAt || null,

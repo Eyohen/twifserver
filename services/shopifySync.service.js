@@ -124,7 +124,102 @@ const recordSyncEvent = async ({ type, shopifyId, dedupeKey, result, errorMessag
   }
 };
 
+// Bringing across what the store already holds. Webhooks only ever report what
+// happens from now on, so the customers and orders that were there before are
+// read from Shopify directly. The same upserts the webhooks use run here, so
+// importing twice, or alongside live webhooks, never makes a duplicate.
+//
+// One import runs at a time. Its progress is kept in memory for the page to
+// poll, which is enough for a single server process; a restart simply loses the
+// last report, not any data.
+const importState = {
+  running: false, startedAt: null, finishedAt: null, stage: null,
+  customers: 0, orders: 0, skippedOrders: 0, failures: 0, errors: [], error: null,
+};
+
+const resetImportState = () => Object.assign(importState, {
+  running: true, startedAt: new Date().toISOString(), finishedAt: null, stage: 'customers',
+  customers: 0, orders: 0, skippedOrders: 0, failures: 0, errors: [], error: null,
+});
+
+const noteFailure = (what, error) => {
+  importState.failures += 1;
+  if (importState.errors.length < 10) importState.errors.push(`${what}: ${String(error.message).slice(0, 160)}`);
+};
+
+const runImport = async ({ shop, accessToken, fetchCustomersPage, fetchOrdersPage, describeError }) => {
+  try {
+    let pageInfo = null;
+    do {
+      const page = await fetchCustomersPage({ shop, accessToken, pageInfo });
+      for (const customer of page.customers) {
+        try { await findOrCreateCustomerFromShopify(customer); importState.customers += 1; } catch (error) { noteFailure(`Customer ${customer.id}`, error); }
+      }
+      pageInfo = page.nextPageInfo;
+    } while (pageInfo);
+
+    importState.stage = 'orders';
+    pageInfo = null;
+    do {
+      const page = await fetchOrdersPage({ shop, accessToken, pageInfo });
+      for (const order of page.orders) {
+        // Guest checkouts and many POS orders have no customer to attach to.
+        if (!order.customer?.id) { importState.skippedOrders += 1; continue; }
+        try {
+          const customer = await findOrCreateCustomerFromShopify(order.customer);
+          await upsertShopifyOrderFromShopify(order, customer.id);
+          importState.orders += 1;
+        } catch (error) { noteFailure(`Order ${order.id}`, error); }
+      }
+      pageInfo = page.nextPageInfo;
+    } while (pageInfo);
+  } catch (error) {
+    error.friendly = describeError ? describeError(error) : error.message;
+    importState.error = error;
+  } finally {
+    importState.running = false;
+    importState.stage = null;
+    importState.finishedAt = new Date().toISOString();
+  }
+};
+
+// Starts an import and returns at once; nothing is started if one is running.
+const startImport = (clients) => {
+  if (importState.running) return { started: false };
+  resetImportState();
+  runImport(clients).then(async () => {
+    try {
+      await recordSyncEvent({
+        type: 'import',
+        shopifyId: null,
+        dedupeKey: `import-${importState.startedAt}`,
+        result: importState.error ? 'error' : 'success',
+        errorMessage: importState.error ? String(importState.error.friendly || importState.error.message).slice(0, 500) : null,
+        payloadSummary: `Imported ${importState.customers} customers and ${importState.orders} orders${importState.skippedOrders ? `, ${importState.skippedOrders} guest orders skipped` : ''}${importState.failures ? `, ${importState.failures} failed` : ''}`,
+      });
+    } catch (loggingError) {
+      console.error('Failed to record the Shopify import event:', loggingError);
+    }
+  });
+  return { started: true };
+};
+
+const importProgress = () => ({
+  running: importState.running,
+  stage: importState.stage,
+  startedAt: importState.startedAt,
+  finishedAt: importState.finishedAt,
+  customers: importState.customers,
+  orders: importState.orders,
+  skippedOrders: importState.skippedOrders,
+  failures: importState.failures,
+  errors: importState.errors,
+  error: importState.error ? String(importState.error.friendly || importState.error.message) : null,
+});
+
 module.exports = {
+  startImport,
+  importProgress,
   findOrCreateCustomerFromShopify,
   upsertShopifyOrderFromShopify,
   recordSyncEvent,
