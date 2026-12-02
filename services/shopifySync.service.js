@@ -46,10 +46,13 @@ const findOrCreateCustomerFromShopify = async (shopifyCustomer, { fallbackPhone 
   if (!customer && email) customer = await Customer.findOne({ where: { email, ...notArchived } });
 
   if (customer) {
+    // A guest checkout is unverified: it only lets the order be attached, and
+    // never adds an email or number to a profile that was already there.
+    const guest = shopifyCustomerId == null;
     await customer.update({
       shopifyCustomerId: customer.shopifyCustomerId || shopifyCustomerId,
-      email: customer.email || email,
-      phone: customer.phone || phone,
+      email: guest ? customer.email : (customer.email || email),
+      phone: guest ? customer.phone : (customer.phone || phone),
     });
     return customer;
   }

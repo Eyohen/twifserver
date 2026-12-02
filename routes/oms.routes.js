@@ -930,6 +930,9 @@ const invoicesForCustomer = async (sourceInvoice) => {
   const invoices = await SentInvoice.findAll({ order: [['createdAt', 'DESC']] });
 
   return invoices.filter((invoice) => {
+    // An invoice recorded against a different customer is never shown here, even
+    // if it carries the same number (a number freed by archiving can be reused).
+    if (sourceInvoice.customerId && invoice.customerId && invoice.customerId !== sourceInvoice.customerId) return false;
     const candidate = normalizedCustomerIdentity(invoice);
     if (identity.phone) return candidate.phone === identity.phone;
     if (identity.email) return candidate.email === identity.email;
@@ -2901,10 +2904,20 @@ router.get('/track/:token/profile', asyncHandler(async (req, res) => {
 
   const invoices = await invoicesForCustomer(sourceInvoice);
   const identity = normalizedCustomerIdentity(sourceInvoice);
-  const customerRecord = identity.phone
-    ? (await Customer.findAll({ attributes: ['id', 'fullName', 'phone', 'email', 'storeCreditBalance', 'measurements', 'category'] }))
-      .find((candidate) => phoneKey(candidate.phone) === identity.phone) || null
-    : identity.email ? await Customer.findOne({ where: { email: sourceInvoice.customerEmail } }) : null;
+  // The customer whose store credit and measurements are shown. An invoice that
+  // knows its customer uses that record alone. Otherwise the number must point at
+  // exactly one active customer; if it is ambiguous, nothing is shown rather than
+  // risk showing someone else's details.
+  let customerRecord = null;
+  if (sourceInvoice.customerId) {
+    customerRecord = await Customer.findByPk(sourceInvoice.customerId, { attributes: ['id', 'fullName', 'phone', 'email', 'storeCreditBalance', 'measurements', 'category'] });
+  } else if (identity.phone) {
+    const matches = (await Customer.findAll({ attributes: ['id', 'fullName', 'phone', 'email', 'storeCreditBalance', 'measurements', 'category'] }))
+      .filter((candidate) => candidate.category !== 'Archived' && phoneKey(candidate.phone) === identity.phone);
+    customerRecord = matches.length === 1 ? matches[0] : null;
+  } else if (identity.email) {
+    customerRecord = await Customer.findOne({ where: { email: sourceInvoice.customerEmail } });
+  }
   const invoiceHistory = invoices.map((invoice) => {
     const payload = invoice.payload || {};
     const items = Array.isArray(payload.items) ? payload.items : [];
