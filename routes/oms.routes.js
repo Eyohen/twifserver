@@ -13,6 +13,7 @@ const { refreshStoreCache, listStores, storeKeys, normalizeStoreKey } = require(
 const { refreshDepartmentCache, listDepartments, withAdditionalInformation } = require('../utils/departmentDirectory');
 const { sendEmail } = require('../services/email.service');
 const cloudinaryService = require('../services/cloudinary.service');
+const { phoneKey, samePhone } = require('../utils/phone');
 
 const { signStaffToken, requireStaff, requireRole } = require('../middleware/staffAuth');
 
@@ -919,7 +920,7 @@ const findSentInvoiceByTrackingToken = async (token) => {
 };
 
 const normalizedCustomerIdentity = (invoice) => {
-  const phone = String(invoice.customerPhone || '').replace(/\D/g, '');
+  const phone = phoneKey(invoice.customerPhone);
   const email = String(invoice.customerEmail || '').trim().toLowerCase();
   return { phone, email };
 };
@@ -1590,9 +1591,11 @@ const findCustomerByEmail = async (email, exceptId) => {
 
 // A phone number freed up by archiving a customer (a recycled SIM, a walk-in
 // re-registering) must be reusable — only an active customer can hold a clash.
+// Compared by the last ten digits, so 0803 111 2222 and +234 803 111 2222 are the
+// same customer, whether the number came from a manual entry or from Shopify.
 const findCustomerByPhone = async (phone, exceptId) => {
   const rows = await Customer.findAll({ attributes: ['id', 'fullName', 'phone', 'category'] });
-  return rows.find((row) => row.category !== 'Archived' && String(row.phone || '').trim() === String(phone || '').trim() && row.id !== exceptId);
+  return rows.find((row) => row.category !== 'Archived' && samePhone(row.phone, phone) && row.id !== exceptId);
 };
 
 // Records created before the address was required, or before it had to be
@@ -1766,7 +1769,7 @@ router.get('/customers', asyncHandler(async (req, res) => {
       invoices: [],
     };
     profiles.push(profile);
-    const phone = String(customer.phone || '').replace(/\D/g, '');
+    const phone = phoneKey(customer.phone);
     const email = String(customer.email || '').trim().toLowerCase();
     if (phone) phoneIndex.set(phone, profile);
     if (email) emailIndex.set(email, profile);
@@ -1774,7 +1777,7 @@ router.get('/customers', asyncHandler(async (req, res) => {
   });
 
   sentInvoices.forEach((invoice) => {
-    const phone = String(invoice.customerPhone || '').replace(/\D/g, '');
+    const phone = phoneKey(invoice.customerPhone);
     const email = String(invoice.customerEmail || '').trim().toLowerCase();
     // An invoice that knows its real customer is matched by that id alone —
     // never by phone/email. A phone number freed by archiving a customer can
@@ -2898,10 +2901,10 @@ router.get('/track/:token/profile', asyncHandler(async (req, res) => {
 
   const invoices = await invoicesForCustomer(sourceInvoice);
   const identity = normalizedCustomerIdentity(sourceInvoice);
-  const customerWhere = identity.phone
-    ? { phone: sourceInvoice.customerPhone }
-    : identity.email ? { email: sourceInvoice.customerEmail } : null;
-  const customerRecord = customerWhere ? await Customer.findOne({ where: customerWhere }) : null;
+  const customerRecord = identity.phone
+    ? (await Customer.findAll({ attributes: ['id', 'fullName', 'phone', 'email', 'storeCreditBalance', 'measurements', 'category'] }))
+      .find((candidate) => phoneKey(candidate.phone) === identity.phone) || null
+    : identity.email ? await Customer.findOne({ where: { email: sourceInvoice.customerEmail } }) : null;
   const invoiceHistory = invoices.map((invoice) => {
     const payload = invoice.payload || {};
     const items = Array.isArray(payload.items) ? payload.items : [];

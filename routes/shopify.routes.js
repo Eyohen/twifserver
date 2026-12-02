@@ -17,6 +17,7 @@ const {
 } = require('../utils/shopifyClient');
 const {
   findOrCreateCustomerFromShopify,
+  customerFromOrder,
   upsertShopifyOrderFromShopify,
   recordSyncEvent,
   startImport,
@@ -196,22 +197,21 @@ router.post('/webhooks/customers', requireWebhookSignature, asyncHandler(async (
 
 router.post('/webhooks/orders', requireWebhookSignature, asyncHandler(async (req, res) => {
   const payload = req.body;
-  if (!payload.customer?.id) {
-    // Guest checkouts and many POS orders carry customer: null. Falling
-    // through to findOrCreateCustomerFromShopify would synthesize a
-    // shopifyCustomerId of the literal string "undefined", merging every
-    // guest order onto one shared phantom customer.
+  // A guest checkout has no Shopify customer; it is attached by the phone number
+  // on the order. With no number there is nobody to attach it to, so it is skipped.
+  const owner = customerFromOrder(payload);
+  if (!owner) {
     await recordSyncEvent({
       type: 'order',
       shopifyId: payload.id != null ? String(payload.id) : null,
       dedupeKey: req.shopifyDedupeKey,
       result: 'skipped',
-      payloadSummary: 'Guest/POS order with no linked Shopify customer — skipped',
+      payloadSummary: 'Guest/POS order with no customer or phone number — skipped',
     });
     return res.status(200).send('ok');
   }
   try {
-    const customer = await findOrCreateCustomerFromShopify(payload.customer);
+    const customer = await findOrCreateCustomerFromShopify(owner.customer, { fallbackPhone: owner.fallbackPhone });
     const order = await upsertShopifyOrderFromShopify(payload, customer.id);
     await recordSyncEvent({
       type: 'order',
@@ -297,20 +297,6 @@ router.get('/sync-status', requireStaff, requireRole('owner', 'admin'), asyncHan
         scopes: store?.scopes || '',
         installedAt: store?.installedAt || null,
         webhookAddresses: [...new Set(WEBHOOK_TOPICS.map(([, path]) => `${appOrigin()}${path}`))],
-        // Temporary: what this running server can see, to find why a variable
-        // shows as missing. Lengths and names only, never values.
-        diagnostics: {
-          lengths: {
-            SHOPIFY_CLIENT_ID: String(process.env.SHOPIFY_CLIENT_ID || '').length,
-            SHOPIFY_CLIENT_SECRET: String(process.env.SHOPIFY_CLIENT_SECRET || '').length,
-            ENCRYPTION_KEY: String(process.env.ENCRYPTION_KEY || '').length,
-          },
-          matchingNames: Object.keys(process.env).filter((name) => /shopify|encrypt/i.test(name)).map((name) => JSON.stringify(name)),
-          service: process.env.RAILWAY_SERVICE_NAME || null,
-          environment: process.env.RAILWAY_ENVIRONMENT_NAME || null,
-          deployment: process.env.RAILWAY_DEPLOYMENT_ID || null,
-          commit: (process.env.RAILWAY_GIT_COMMIT_SHA || '').slice(0, 7) || null,
-        },
       },
       linkedCustomers,
       ordersSynced,

@@ -2,14 +2,9 @@
 
 const crypto = require('crypto');
 const db = require('../models');
+const { phoneKey } = require('../utils/phone');
 
 const { Customer, ShopifyOrder, ShopifySyncEvent } = db;
-
-// Shopify normalizes phone numbers to E.164 (+2348012345678); this OMS
-// stores local format (08012345678). Comparing the last 10 digits matches
-// across both formats without touching how phone is stored/displayed
-// elsewhere in the app.
-const last10Digits = (phone) => String(phone || '').replace(/\D/g, '').slice(-10);
 
 const shopifyFullName = (shopifyCustomer) => {
   const name = [shopifyCustomer.first_name, shopifyCustomer.last_name]
@@ -19,29 +14,40 @@ const shopifyFullName = (shopifyCustomer) => {
   return name || 'Shopify Customer';
 };
 
-// Matched in this order: a customer already linked to this exact Shopify
-// id, then by email, then by phone — so a bespoke customer who later
-// orders on Shopify (or vice versa) ends up as one profile, not two. Once
-// matched, shopifyCustomerId is stamped on so later webhooks for the same
-// Shopify customer land here even if they change their email afterward.
-const findOrCreateCustomerFromShopify = async (shopifyCustomer) => {
-  const shopifyCustomerId = String(shopifyCustomer.id);
-  const email = shopifyCustomer.email ? String(shopifyCustomer.email).trim() : null;
-  const phone = shopifyCustomer.phone ? String(shopifyCustomer.phone).trim() : null;
+// The phone number is what identifies a person, so it is tried first: a bespoke
+// customer who later orders on Shopify (or the other way round) ends up as one
+// profile, whichever way each number was written. The order is the Shopify id
+// this customer was linked to before, then phone (last ten digits), then email.
+// Archived customers are never matched, since their number may now belong to
+// someone else. Once matched, the Shopify id is stamped on if there is none yet,
+// so later webhooks land here even if the number or email changes.
+//
+// fallbackPhone is the number on the order (shipping, billing or the order
+// itself), used when the Shopify customer record carries none.
+const phoneOfShopifyCustomer = (shopifyCustomer, fallbackPhone) => String(
+  shopifyCustomer.phone
+  || shopifyCustomer.default_address?.phone
+  || (Array.isArray(shopifyCustomer.addresses) ? shopifyCustomer.addresses.find((address) => address?.phone)?.phone : '')
+  || fallbackPhone
+  || '',
+).trim();
 
-  let customer = await Customer.findOne({ where: { shopifyCustomerId } });
-  if (!customer && email) customer = await Customer.findOne({ where: { email } });
-  if (!customer && phone) {
-    const targetPhone = last10Digits(phone);
-    if (targetPhone) {
-      const candidates = await Customer.findAll({ where: { phone: { [db.Sequelize.Op.ne]: null } } });
-      customer = candidates.find((candidate) => last10Digits(candidate.phone) === targetPhone) || null;
-    }
+const findOrCreateCustomerFromShopify = async (shopifyCustomer, { fallbackPhone } = {}) => {
+  const shopifyCustomerId = shopifyCustomer.id != null ? String(shopifyCustomer.id) : null;
+  const email = shopifyCustomer.email ? String(shopifyCustomer.email).trim() : null;
+  const phone = phoneOfShopifyCustomer(shopifyCustomer, fallbackPhone) || null;
+  const notArchived = { category: { [db.Sequelize.Op.ne]: 'Archived' } };
+
+  let customer = shopifyCustomerId ? await Customer.findOne({ where: { shopifyCustomerId } }) : null;
+  if (!customer && phoneKey(phone)) {
+    const candidates = await Customer.findAll({ where: { phone: { [db.Sequelize.Op.ne]: null }, ...notArchived }, order: [['createdAt', 'ASC']] });
+    customer = candidates.find((candidate) => phoneKey(candidate.phone) === phoneKey(phone)) || null;
   }
+  if (!customer && email) customer = await Customer.findOne({ where: { email, ...notArchived } });
 
   if (customer) {
     await customer.update({
-      shopifyCustomerId,
+      shopifyCustomerId: customer.shopifyCustomerId || shopifyCustomerId,
       email: customer.email || email,
       phone: customer.phone || phone,
     });
@@ -64,17 +70,40 @@ const findOrCreateCustomerFromShopify = async (shopifyCustomer) => {
     // caught by the lookups above — a race let another concurrent webhook
     // create it first. Link to that existing customer instead of failing
     // the whole sync.
-    const collided = (await Customer.findOne({ where: { shopifyCustomerId } }))
+    const collided = (shopifyCustomerId ? await Customer.findOne({ where: { shopifyCustomerId } }) : null)
       || (phone ? await Customer.findOne({ where: { phone } }) : null);
     if (!collided) throw error;
 
     await collided.update({
-      shopifyCustomerId,
+      shopifyCustomerId: collided.shopifyCustomerId || shopifyCustomerId,
       email: collided.email || email,
       phone: collided.phone || phone,
     });
     return collided;
   }
+};
+
+// Who an order belongs to. A Shopify customer on the order is used as it is. A
+// guest checkout has none, so the order's own contact details stand in — but only
+// when there is a phone number to identify them by; without one there is nobody
+// to attach the order to, and it is skipped.
+const customerFromOrder = (order) => {
+  const fallbackPhone = String(
+    order.customer?.phone || order.phone || order.shipping_address?.phone || order.billing_address?.phone || '',
+  ).trim();
+  if (order.customer?.id) return { customer: order.customer, fallbackPhone };
+  if (!phoneKey(fallbackPhone)) return null;
+  const address = order.shipping_address || order.billing_address || {};
+  return {
+    customer: {
+      id: null,
+      first_name: order.customer?.first_name || address.first_name || '',
+      last_name: order.customer?.last_name || address.last_name || '',
+      email: order.email || order.contact_email || order.customer?.email || null,
+      phone: fallbackPhone,
+    },
+    fallbackPhone,
+  };
 };
 
 // Summary only — no line items. Keyed on shopifyOrderId so re-delivery of
@@ -163,10 +192,11 @@ const runImport = async ({ shop, accessToken, fetchCustomersPage, fetchOrdersPag
     do {
       const page = await fetchOrdersPage({ shop, accessToken, pageInfo });
       for (const order of page.orders) {
-        // Guest checkouts and many POS orders have no customer to attach to.
-        if (!order.customer?.id) { importState.skippedOrders += 1; continue; }
+        // Guest checkouts and POS orders with no phone number have nobody to attach to.
+        const owner = customerFromOrder(order);
+        if (!owner) { importState.skippedOrders += 1; continue; }
         try {
-          const customer = await findOrCreateCustomerFromShopify(order.customer);
+          const customer = await findOrCreateCustomerFromShopify(owner.customer, { fallbackPhone: owner.fallbackPhone });
           await upsertShopifyOrderFromShopify(order, customer.id);
           importState.orders += 1;
         } catch (error) { noteFailure(`Order ${order.id}`, error); }
@@ -221,6 +251,7 @@ module.exports = {
   startImport,
   importProgress,
   findOrCreateCustomerFromShopify,
+  customerFromOrder,
   upsertShopifyOrderFromShopify,
   recordSyncEvent,
 };
