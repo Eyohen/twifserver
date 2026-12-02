@@ -264,7 +264,7 @@ router.get('/metrics', requireStaff, requireRole('owner', 'admin'), asyncHandler
   res.json({ success: true, data: { metrics: await shopifyOrders.metrics(req.query) } });
 }));
 
-router.post('/import', requireStaff, requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+router.post('/import', requireStaff, requireRole('owner'), asyncHandler(async (req, res) => {
   const connection = await requireConnection(res);
   if (!connection) return null;
   const outcome = startImport({
@@ -277,20 +277,20 @@ router.post('/import', requireStaff, requireRole('owner', 'admin'), asyncHandler
   return res.status(202).json({ success: true, data: { ...outcome, progress: importProgress() } });
 }));
 
-router.get('/import-status', requireStaff, requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+router.get('/import-status', requireStaff, requireRole('owner'), asyncHandler(async (req, res) => {
   res.json({ success: true, data: importProgress() });
 }));
 
 // Subscribes the shop to the events again, for when it was not done at install
 // or a subscription was removed in Shopify.
-router.post('/register-webhooks', requireStaff, requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+router.post('/register-webhooks', requireStaff, requireRole('owner'), asyncHandler(async (req, res) => {
   const connection = await requireConnection(res);
   if (!connection) return null;
   const webhooks = await registerAllWebhooks({ shop: connection.store.shopDomain, accessToken: connection.accessToken });
   return res.json({ success: true, data: { webhooks } });
 }));
 
-router.get('/sync-status', requireStaff, requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+router.get('/sync-status', requireStaff, requireRole('owner'), asyncHandler(async (req, res) => {
   const [linkedCustomers, ordersSynced, lastEvent, recentEvents] = await Promise.all([
     Customer.count({ where: { shopifyCustomerId: { [db.Sequelize.Op.ne]: null } } }),
     ShopifyOrder.count(),
