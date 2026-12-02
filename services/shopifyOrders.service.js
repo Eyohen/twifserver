@@ -50,6 +50,7 @@ const detailsFromShopifyOrder = (order) => {
     note: order.note ? String(order.note) : '',
     tags: order.tags ? String(order.tags) : '',
     source: order.source_name ? String(order.source_name) : '',
+    locationId: order.location_id != null ? String(order.location_id) : '',
     gateway: Array.isArray(order.payment_gateway_names) ? order.payment_gateway_names.join(', ') : '',
   };
 };
@@ -59,6 +60,35 @@ const detailsFromShopifyOrder = (order) => {
 const adminUrlOf = (row) => {
   const handle = String(process.env.SHOPIFY_SHOP_DOMAIN || '').replace(/\.myshopify\.com$/i, '');
   return handle && row.shopifyOrderId ? `https://admin.shopify.com/store/${handle}/orders/${row.shopifyOrderId}` : null;
+};
+
+// Which store an order came from, as Shopify shows it: the sales channel (online
+// store, point of sale…) and, for a shop sale, the location's name. Names of
+// locations need the app to have the read_locations permission; without it the
+// channel is shown alone. Looked up once in ten minutes, never blocking the order.
+const CHANNELS = { web: 'Online Store', pos: 'Point of Sale', shopify_draft_order: 'Draft order', iphone: 'Shopify mobile app', android: 'Shopify mobile app' };
+const channelLabel = (name) => {
+  const key = String(name || '').trim();
+  if (!key) return '';
+  return CHANNELS[key] || key.replace(/_/g, ' ').replace(/^./, (letter) => letter.toUpperCase());
+};
+
+const locationCache = { at: 0, names: new Map() };
+const locationNameOf = async (locationId) => {
+  if (!locationId) return '';
+  if (Date.now() - locationCache.at > 10 * 60 * 1000) {
+    locationCache.at = Date.now();
+    try {
+      const Encryption = require('../utils/encryption');
+      const { fetchPage } = require('../utils/shopifyClient');
+      const store = await db.ShopifyStore.findOne({ where: { shopDomain: process.env.SHOPIFY_SHOP_DOMAIN || '' } });
+      if (store?.accessTokenEncrypted) {
+        const { items } = await fetchPage({ shop: store.shopDomain, accessToken: Encryption.decryptApiKey(store.accessTokenEncrypted), resource: 'locations' });
+        locationCache.names = new Map(items.map((location) => [String(location.id), String(location.name || '')]));
+      }
+    } catch { /* the permission may not have been granted; the channel is shown alone */ }
+  }
+  return locationCache.names.get(String(locationId)) || '';
 };
 
 const summaryOf = (row) => ({
@@ -126,7 +156,12 @@ const getOrder = async (id) => {
     include: [{ model: Customer, as: 'customer', attributes: ['id', 'fullName', 'phone', 'email'], required: false }],
   });
   if (!row) return null;
-  return { ...summaryOf(row), details: row.details || null };
+  const details = row.details || null;
+  return {
+    ...summaryOf(row),
+    details,
+    store: details ? { channel: channelLabel(details.source), location: await locationNameOf(details.locationId) } : null,
+  };
 };
 
 // Figures for a period. Revenue is what has been paid; orders awaiting payment

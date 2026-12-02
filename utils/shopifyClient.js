@@ -132,6 +132,7 @@ module.exports = {
   verifyOAuthHmac,
   buildAuthorizeUrl,
   exchangeCodeForToken,
+  fetchPage,
   fetchCustomersPage,
   fetchOrdersPage,
   registerWebhook,

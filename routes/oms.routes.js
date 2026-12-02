@@ -1715,6 +1715,7 @@ router.post('/customers', asyncHandler(async (req, res) => {
     email: hasEmail ? String(email).trim() : null,
     category,
     measurements: storedMeasurements,
+    origin: 'platform',
     portalToken: crypto.randomBytes(32).toString('hex'),
   });
 
@@ -1791,6 +1792,8 @@ router.get('/customers', asyncHandler(async (req, res) => {
       measurements: customer.measurements || {},
       createdAt: customer.createdAt,
       updatedAt: customer.updatedAt,
+      shopifyLinked: Boolean(customer.shopifyCustomerId),
+      origin: customer.origin || null,
       invoices: [],
     };
     profiles.push(profile);
@@ -1868,6 +1871,16 @@ router.get('/customers', asyncHandler(async (req, res) => {
       measurements: Object.fromEntries(
         Object.entries(profile.measurements || {}).filter(([key]) => key !== 'profile')
       ),
+      // Where this customer exists. On the platform (RTW) unless the Shopify sync
+      // created them and nothing has happened to them here; in Shopify if linked
+      // to a Shopify customer or holding Shopify orders. The sync links a
+      // customer by phone, then email, so someone in both shows as 'both'.
+      source: (() => {
+        const inShopify = Boolean(profile.shopifyLinked) || (shopifyOrdersByCustomerId.get(profile.id) || []).length > 0;
+        const onPlatform = profile.origin !== 'shopify' || profile.invoices.length > 0;
+        if (inShopify && onPlatform) return 'both';
+        return inShopify ? 'shopify' : 'rtw';
+      })(),
       totalOrders: profile.invoices.length,
       confirmedOrders: profile.invoices.filter((invoice) => Boolean(invoice.payload?.orderSheet)).length,
       twelveMonthSpend: recentInvoices.reduce((sum, invoice) => sum + Number(invoice.total || 0), 0),

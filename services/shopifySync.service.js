@@ -64,6 +64,7 @@ const findOrCreateCustomerFromShopify = async (shopifyCustomer, { fallbackPhone 
       email,
       phone,
       shopifyCustomerId,
+      origin: 'shopify',
       category: 'New',
       portalToken: crypto.randomBytes(32).toString('hex'),
     });

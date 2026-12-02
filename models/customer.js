@@ -56,6 +56,13 @@ module.exports = (sequelize, DataTypes) => {
       allowNull: true,
       unique: true,
     },
+    // Where the profile was first created: 'platform' (added here, by hand or
+    // from an invoice) or 'shopify' (created by the Shopify sync). Null on older
+    // rows, which all predate the sync and so count as created on the platform.
+    origin: {
+      type: DataTypes.STRING(20),
+      allowNull: true,
+    },
   }, {
     tableName: 'Customers',
     timestamps: true,
