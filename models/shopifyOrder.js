@@ -50,6 +50,12 @@ module.exports = (sequelize, DataTypes) => {
       type: DataTypes.STRING(500),
       allowNull: true,
     },
+    // Items, totals breakdown, delivery address and notes, kept from the order
+    // so it can be shown in full. Null on orders synced before this was kept.
+    details: {
+      type: DataTypes.JSONB,
+      allowNull: true,
+    },
   }, {
     tableName: 'ShopifyOrders',
     timestamps: true,

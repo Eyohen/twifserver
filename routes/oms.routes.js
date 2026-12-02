@@ -925,14 +925,36 @@ const normalizedCustomerIdentity = (invoice) => {
   return { phone, email };
 };
 
+// The one active customer a number belongs to, or null when there is none or more
+// than one. Archived customers never count, since their number may be reused.
+const activeCustomerForPhone = async (key) => {
+  if (!key) return null;
+  const rows = await Customer.findAll({ attributes: ['id', 'phone', 'category'], where: { phone: { [Op.ne]: null }, category: { [Op.ne]: 'Archived' } } });
+  const matches = rows.filter((row) => phoneKey(row.phone) === key);
+  return matches.length === 1 ? matches[0] : null;
+};
+const activeCustomerForEmail = async (email) => {
+  const wanted = String(email || '').trim().toLowerCase();
+  if (!wanted) return null;
+  const rows = await Customer.findAll({ where: { email: { [Op.iLike]: wanted }, category: { [Op.ne]: 'Archived' } } });
+  const matches = rows.filter((row) => String(row.email || '').trim().toLowerCase() === wanted);
+  return matches.length === 1 ? matches[0] : null;
+};
+
 const invoicesForCustomer = async (sourceInvoice) => {
   const identity = normalizedCustomerIdentity(sourceInvoice);
   const invoices = await SentInvoice.findAll({ order: [['createdAt', 'DESC']] });
 
+  // Who these invoices belong to: the invoice's own customer, or else the single
+  // active customer for its number. An invoice recorded against anyone else is
+  // never shown here, even if it carries the same number; one recorded against
+  // nobody (older rows) is matched by the number as before.
+  const ownerId = sourceInvoice.customerId
+    || (identity.phone ? (await activeCustomerForPhone(identity.phone))?.id : null)
+    || null;
+
   return invoices.filter((invoice) => {
-    // An invoice recorded against a different customer is never shown here, even
-    // if it carries the same number (a number freed by archiving can be reused).
-    if (sourceInvoice.customerId && invoice.customerId && invoice.customerId !== sourceInvoice.customerId) return false;
+    if (invoice.customerId && invoice.customerId !== ownerId) return false;
     const candidate = normalizedCustomerIdentity(invoice);
     if (identity.phone) return candidate.phone === identity.phone;
     if (identity.email) return candidate.email === identity.email;
@@ -2912,11 +2934,10 @@ router.get('/track/:token/profile', asyncHandler(async (req, res) => {
   if (sourceInvoice.customerId) {
     customerRecord = await Customer.findByPk(sourceInvoice.customerId, { attributes: ['id', 'fullName', 'phone', 'email', 'storeCreditBalance', 'measurements', 'category'] });
   } else if (identity.phone) {
-    const matches = (await Customer.findAll({ attributes: ['id', 'fullName', 'phone', 'email', 'storeCreditBalance', 'measurements', 'category'] }))
-      .filter((candidate) => candidate.category !== 'Archived' && phoneKey(candidate.phone) === identity.phone);
-    customerRecord = matches.length === 1 ? matches[0] : null;
+    const unique = await activeCustomerForPhone(identity.phone);
+    customerRecord = unique ? await Customer.findByPk(unique.id, { attributes: ['id', 'fullName', 'phone', 'email', 'storeCreditBalance', 'measurements', 'category'] }) : null;
   } else if (identity.email) {
-    customerRecord = await Customer.findOne({ where: { email: sourceInvoice.customerEmail } });
+    customerRecord = await activeCustomerForEmail(sourceInvoice.customerEmail);
   }
   const invoiceHistory = invoices.map((invoice) => {
     const payload = invoice.payload || {};

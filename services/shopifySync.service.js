@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const db = require('../models');
 const { phoneKey } = require('../utils/phone');
+const { detailsFromShopifyOrder } = require('./shopifyOrders.service');
 
 const { Customer, ShopifyOrder, ShopifySyncEvent } = db;
 
@@ -127,6 +128,7 @@ const upsertShopifyOrderFromShopify = async (shopifyOrder, customerId) => {
       fulfillmentStatus: shopifyOrder.fulfillment_status || null,
       placedAt: shopifyOrder.created_at || null,
       shopifyAdminUrl: shopifyOrder.admin_graphql_api_id || null,
+      details: detailsFromShopifyOrder(shopifyOrder),
     },
   });
 
@@ -135,6 +137,7 @@ const upsertShopifyOrderFromShopify = async (shopifyOrder, customerId) => {
     financialStatus: shopifyOrder.financial_status || order.financialStatus,
     fulfillmentStatus: shopifyOrder.fulfillment_status || order.fulfillmentStatus,
     total: shopifyOrder.total_price != null ? Number(shopifyOrder.total_price) : order.total,
+    details: detailsFromShopifyOrder(shopifyOrder),
   });
 
   return order;

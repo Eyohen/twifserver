@@ -24,6 +24,8 @@ const {
   importProgress,
 } = require('../services/shopifySync.service');
 
+const shopifyOrders = require('../services/shopifyOrders.service');
+
 const router = express.Router();
 const { ShopifyStore, ShopifySyncEvent, Customer, ShopifyOrder } = db;
 
@@ -247,6 +249,21 @@ const requireConnection = async (res) => {
 };
 
 // Brings across the customers and orders the store already holds.
+router.get('/orders', requireStaff, requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+  res.json({ success: true, data: await shopifyOrders.listOrders(req.query) });
+}));
+
+router.get('/orders/:id', requireStaff, requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+  if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(404).json({ success: false, message: 'Order not found.' });
+  const order = await shopifyOrders.getOrder(req.params.id);
+  if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
+  res.json({ success: true, data: { order } });
+}));
+
+router.get('/metrics', requireStaff, requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+  res.json({ success: true, data: { metrics: await shopifyOrders.metrics(req.query) } });
+}));
+
 router.post('/import', requireStaff, requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
   const connection = await requireConnection(res);
   if (!connection) return null;

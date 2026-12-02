@@ -1,0 +1,190 @@
+'use strict';
+
+const db = require('../models');
+const { phoneKey } = require('../utils/phone');
+
+const { Customer, ShopifyOrder } = db;
+const { Op } = db.Sequelize;
+
+// Nigeria is UTC+1 all year, so a day filter means that day in Lagos, not in UTC.
+const dayStart = (day) => (/^\d{4}-\d{2}-\d{2}$/.test(String(day || '')) ? new Date(`${day}T00:00:00+01:00`) : null);
+const dayEnd = (day) => (/^\d{4}-\d{2}-\d{2}$/.test(String(day || '')) ? new Date(`${day}T23:59:59.999+01:00`) : null);
+
+const periodWhere = (from, to) => {
+  const start = dayStart(from);
+  const end = dayEnd(to);
+  if (!start && !end) return {};
+  return { placedAt: { ...(start ? { [Op.gte]: start } : {}), ...(end ? { [Op.lte]: end } : {}) } };
+};
+
+// What is kept from a Shopify order beyond the summary columns: enough to show
+// what was bought and where it goes, without the whole payload.
+const money = (value) => Number(value || 0);
+const detailsFromShopifyOrder = (order) => {
+  const address = order.shipping_address || order.billing_address || null;
+  return {
+    lineItems: (Array.isArray(order.line_items) ? order.line_items : []).map((item) => ({
+      title: String(item.title || item.name || 'Item'),
+      variantTitle: item.variant_title ? String(item.variant_title) : '',
+      sku: item.sku ? String(item.sku) : '',
+      quantity: Number(item.quantity || 1),
+      price: money(item.price),
+    })),
+    subtotal: money(order.subtotal_price),
+    shipping: money(order.total_shipping_price_set?.shop_money?.amount ?? order.shipping_lines?.[0]?.price),
+    discounts: money(order.total_discounts),
+    tax: money(order.total_tax),
+    customerName: [order.customer?.first_name, order.customer?.last_name].filter(Boolean).join(' ')
+      || [address?.first_name, address?.last_name].filter(Boolean).join(' '),
+    email: order.email || order.contact_email || order.customer?.email || '',
+    phone: order.phone || order.customer?.phone || address?.phone || '',
+    shippingAddress: address ? {
+      name: [address.first_name, address.last_name].filter(Boolean).join(' ') || address.name || '',
+      line1: address.address1 || '',
+      line2: address.address2 || '',
+      city: address.city || '',
+      state: address.province || '',
+      country: address.country || '',
+      phone: address.phone || '',
+    } : null,
+    note: order.note ? String(order.note) : '',
+    tags: order.tags ? String(order.tags) : '',
+    source: order.source_name ? String(order.source_name) : '',
+    gateway: Array.isArray(order.payment_gateway_names) ? order.payment_gateway_names.join(', ') : '',
+  };
+};
+
+// Where the order lives in Shopify's admin. The stored value is Shopify's internal
+// id, not a link, so the link is built from the order id and the shop name.
+const adminUrlOf = (row) => {
+  const handle = String(process.env.SHOPIFY_SHOP_DOMAIN || '').replace(/\.myshopify\.com$/i, '');
+  return handle && row.shopifyOrderId ? `https://admin.shopify.com/store/${handle}/orders/${row.shopifyOrderId}` : null;
+};
+
+const summaryOf = (row) => ({
+  id: row.id,
+  orderNumber: row.orderNumber,
+  placedAt: row.placedAt,
+  total: Number(row.total || 0),
+  currency: row.currency || 'NGN',
+  financialStatus: row.financialStatus || 'pending',
+  fulfillmentStatus: row.fulfillmentStatus || 'unfulfilled',
+  shopifyAdminUrl: adminUrlOf(row),
+  itemCount: Array.isArray(row.details?.lineItems) ? row.details.lineItems.reduce((sum, item) => sum + Number(item.quantity || 0), 0) : null,
+  customer: row.customer ? {
+    id: row.customer.id, fullName: row.customer.fullName, phone: row.customer.phone, email: row.customer.email,
+  } : null,
+});
+
+const filtersWhere = ({ from, to, payment, fulfillment }) => {
+  const where = { ...periodWhere(from, to) };
+  if (payment) where.financialStatus = payment === 'pending' ? { [Op.or]: [payment, null] } : payment;
+  if (fulfillment) {
+    where.fulfillmentStatus = fulfillment === 'unfulfilled' ? { [Op.or]: [null, 'unfulfilled'] } : fulfillment;
+  }
+  return where;
+};
+
+const listOrders = async (query) => {
+  const page = Math.max(1, parseInt(query.page, 10) || 1);
+  const pageSize = Math.min(100, Math.max(1, parseInt(query.pageSize, 10) || 50));
+  const where = filtersWhere(query);
+  const search = String(query.search || '').trim();
+
+  const include = [{ model: Customer, as: 'customer', attributes: ['id', 'fullName', 'phone', 'email'], required: false }];
+  let rows;
+  let total;
+
+  if (search) {
+    // Order number, customer name or email by text; phone by its digits, so
+    // "0803…" finds a customer stored as "+234803…". Done over the filtered set
+    // in memory: a store's orders are far fewer than the invoices elsewhere.
+    const all = await ShopifyOrder.findAll({ where, include, order: [['placedAt', 'DESC'], ['createdAt', 'DESC']] });
+    const needle = search.toLowerCase();
+    const digits = search.replace(/\D/g, '');
+    const matched = all.filter((row) => {
+      if (String(row.orderNumber || '').toLowerCase().includes(needle.replace(/^#/, '')) || String(row.orderNumber || '').toLowerCase().includes(needle)) return true;
+      const customer = row.customer;
+      if (customer && (String(customer.fullName || '').toLowerCase().includes(needle) || String(customer.email || '').toLowerCase().includes(needle))) return true;
+      return digits.length >= 4 && customer && phoneKey(customer.phone).includes(digits.slice(-10));
+    });
+    total = matched.length;
+    rows = matched.slice((page - 1) * pageSize, page * pageSize);
+  } else {
+    const result = await ShopifyOrder.findAndCountAll({
+      where, include, order: [['placedAt', 'DESC'], ['createdAt', 'DESC']], limit: pageSize, offset: (page - 1) * pageSize,
+    });
+    rows = result.rows;
+    total = result.count;
+  }
+
+  return { orders: rows.map(summaryOf), total, page, pageSize };
+};
+
+const getOrder = async (id) => {
+  const row = await ShopifyOrder.findByPk(id, {
+    include: [{ model: Customer, as: 'customer', attributes: ['id', 'fullName', 'phone', 'email'], required: false }],
+  });
+  if (!row) return null;
+  return { ...summaryOf(row), details: row.details || null };
+};
+
+// Figures for a period. Revenue is what has been paid; orders awaiting payment
+// are shown beside it, not in it, and refunded or voided orders are in neither.
+// Kept apart from the bespoke invoice revenue on purpose.
+const metrics = async ({ from, to }) => {
+  const rows = await ShopifyOrder.findAll({
+    where: periodWhere(from, to),
+    attributes: ['id', 'customerId', 'total', 'currency', 'financialStatus', 'fulfillmentStatus', 'placedAt', 'details'],
+  });
+  const paid = rows.filter((row) => ['paid', 'partially_refunded'].includes(row.financialStatus));
+  const awaiting = rows.filter((row) => !row.financialStatus || ['pending', 'authorized', 'partially_paid'].includes(row.financialStatus));
+  const cancelled = rows.filter((row) => ['refunded', 'voided'].includes(row.financialStatus));
+  const live = rows.filter((row) => !['refunded', 'voided'].includes(row.financialStatus));
+  const sum = (list) => list.reduce((total, row) => total + Number(row.total || 0), 0);
+
+  // New = a customer whose first Shopify order falls in the period.
+  const customerIds = [...new Set(live.map((row) => row.customerId))];
+  let newCustomers = 0;
+  if (customerIds.length) {
+    const firsts = await ShopifyOrder.findAll({
+      where: { customerId: { [Op.in]: customerIds } },
+      attributes: ['customerId', [db.sequelize.fn('MIN', db.sequelize.col('placedAt')), 'firstAt']],
+      group: ['customerId'],
+      raw: true,
+    });
+    const start = dayStart(from);
+    newCustomers = firsts.filter((entry) => !start || new Date(entry.firstAt) >= start).length;
+  }
+
+  const products = new Map();
+  live.forEach((row) => {
+    (Array.isArray(row.details?.lineItems) ? row.details.lineItems : []).forEach((item) => {
+      const entry = products.get(item.title) || { title: item.title, quantity: 0, revenue: 0 };
+      entry.quantity += Number(item.quantity || 0);
+      entry.revenue += Number(item.quantity || 0) * Number(item.price || 0);
+      products.set(item.title, entry);
+    });
+  });
+
+  return {
+    currency: rows[0]?.currency || 'NGN',
+    orderCount: live.length,
+    revenue: sum(paid),
+    paidCount: paid.length,
+    averageOrderValue: paid.length ? sum(paid) / paid.length : 0,
+    awaitingPaymentCount: awaiting.length,
+    awaitingPaymentAmount: sum(awaiting),
+    refundedOrVoidedCount: cancelled.length,
+    unfulfilledCount: live.filter((row) => !row.fulfillmentStatus || row.fulfillmentStatus === 'unfulfilled').length,
+    customers: customerIds.length,
+    newCustomers,
+    returningCustomers: customerIds.length - newCustomers,
+    topProducts: [...products.values()].sort((a, b) => b.quantity - a.quantity).slice(0, 5),
+    // Order details are only kept from the next sync on; until an order has been
+    // synced again it has no items, and the product list says so rather than guess.
+    ordersWithoutItems: live.filter((row) => !row.details?.lineItems).length,
+  };
+};
+
+module.exports = { detailsFromShopifyOrder, listOrders, getOrder, metrics };
