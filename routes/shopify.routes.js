@@ -297,6 +297,20 @@ router.get('/sync-status', requireStaff, requireRole('owner', 'admin'), asyncHan
         scopes: store?.scopes || '',
         installedAt: store?.installedAt || null,
         webhookAddresses: [...new Set(WEBHOOK_TOPICS.map(([, path]) => `${appOrigin()}${path}`))],
+        // Temporary: what this running server can see, to find why a variable
+        // shows as missing. Lengths and names only, never values.
+        diagnostics: {
+          lengths: {
+            SHOPIFY_CLIENT_ID: String(process.env.SHOPIFY_CLIENT_ID || '').length,
+            SHOPIFY_CLIENT_SECRET: String(process.env.SHOPIFY_CLIENT_SECRET || '').length,
+            ENCRYPTION_KEY: String(process.env.ENCRYPTION_KEY || '').length,
+          },
+          matchingNames: Object.keys(process.env).filter((name) => /shopify|encrypt/i.test(name)).map((name) => JSON.stringify(name)),
+          service: process.env.RAILWAY_SERVICE_NAME || null,
+          environment: process.env.RAILWAY_ENVIRONMENT_NAME || null,
+          deployment: process.env.RAILWAY_DEPLOYMENT_ID || null,
+          commit: (process.env.RAILWAY_GIT_COMMIT_SHA || '').slice(0, 7) || null,
+        },
       },
       linkedCustomers,
       ordersSynced,
