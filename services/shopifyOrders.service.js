@@ -91,6 +91,12 @@ const locationNameOf = async (locationId) => {
   return locationCache.names.get(String(locationId)) || '';
 };
 
+// The store as shown on an order: null for an order synced before its details were
+// kept, otherwise the channel and, for a shop sale, the location's name.
+const storeOf = async (details) => (details
+  ? { channel: channelLabel(details.source), location: await locationNameOf(details.locationId) }
+  : null);
+
 const summaryOf = (row) => ({
   id: row.id,
   orderNumber: row.orderNumber,
@@ -148,7 +154,8 @@ const listOrders = async (query) => {
     total = result.count;
   }
 
-  return { orders: rows.map(summaryOf), total, page, pageSize };
+  const orders = await Promise.all(rows.map(async (row) => ({ ...summaryOf(row), store: await storeOf(row.details) })));
+  return { orders, total, page, pageSize };
 };
 
 const getOrder = async (id) => {
@@ -160,7 +167,7 @@ const getOrder = async (id) => {
   return {
     ...summaryOf(row),
     details,
-    store: details ? { channel: channelLabel(details.source), location: await locationNameOf(details.locationId) } : null,
+    store: await storeOf(details),
   };
 };
 
