@@ -555,6 +555,30 @@ const invoiceNumber = () => {
   return `twif-${year}-${suffix}`;
 };
 
+// An invoice number nobody has used. The numbers are random, so one drawn for a
+// new invoice can already belong to an older one, and saving over it replaced
+// that invoice's record.
+const unusedInvoiceNumber = async () => {
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    const candidate = invoiceNumber();
+    if (!(await SentInvoice.count({ where: { invoiceNumber: candidate } }))) return candidate;
+  }
+  throw new Error('Could not find a free invoice number');
+};
+
+// A number the form brought with it already sits on another customer's invoice.
+// The same customer's invoice being sent again is a re-send, which is allowed.
+const numberBelongsToSomeoneElse = async (number, customer = {}) => {
+  const taken = await SentInvoice.findOne({ where: { invoiceNumber: number }, attributes: ['customerName', 'customerEmail', 'customerPhone'] });
+  if (!taken) return false;
+  const email = String(customer.email || '').trim().toLowerCase();
+  const name = String(customer.name || customer.fullName || '').trim().toLowerCase();
+  const sameOwner = (email && String(taken.customerEmail || '').trim().toLowerCase() === email)
+    || (customer.phone && samePhone(taken.customerPhone, customer.phone))
+    || (name && String(taken.customerName || '').trim().toLowerCase() === name);
+  return !sameOwner;
+};
+
 const trackingBaseUrl = () => (
   process.env.TRACKING_BASE_URL ||
   process.env.FRONTEND_URL ||
@@ -2229,7 +2253,13 @@ router.post('/invoices/send-email', asyncHandler(async (req, res) => {
     });
   }
 
-  const payload = buildInvoiceHtmlPayload(req.body);
+  // A new invoice never takes a number that is already in use: saving over it
+  // replaced the other customer's invoice.
+  let invoiceBody = req.body;
+  if (!req.body.invoiceNumber || await numberBelongsToSomeoneElse(String(req.body.invoiceNumber), req.body.customer || {})) {
+    invoiceBody = { ...req.body, invoiceNumber: await unusedInvoiceNumber() };
+  }
+  const payload = buildInvoiceHtmlPayload(invoiceBody);
   const zeroTotal = invoiceComesToNothing(payload);
   if (zeroTotal) payload.paymentStatus = 'fully_paid';
   const paymentStatus = normalisedPaymentStatus(payload.paymentStatus);
@@ -3432,9 +3462,16 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
     if (READY_STATES.includes(previousOrderSheet.status) && previousOrderSheet.readyAt) {
       nextOrderSheet.readyAt = previousOrderSheet.readyAt;
       nextOrderSheet.readyBy = previousOrderSheet.readyBy;
+      if (previousOrderSheet.leadTimeStatus) nextOrderSheet.leadTimeStatus = previousOrderSheet.leadTimeStatus;
     } else {
       nextOrderSheet.readyAt = nextOrderSheet.updatedAt;
       nextOrderSheet.readyBy = req.staff?.displayName || null;
+      // The Store Manager's own measure: the day it was marked ready against the
+      // delivery date they chose. Saved against the order when it is marked ready.
+      // The tailor's due date plays no part in it.
+      const status = leadTimeStatusOf(nextOrderSheet.delivery, nextOrderSheet.readyAt);
+      if (status) nextOrderSheet.leadTimeStatus = status;
+      else delete nextOrderSheet.leadTimeStatus;
     }
   } else {
     // The ready date feeds the weekly performance records, so a request body can
@@ -3954,6 +3991,18 @@ router.patch('/jobs/:invoiceNumber/fabrics', requireRole('inventory_manager', 'p
       });
     }
     const [first] = clean;
+    // Fabric that does not come out of stock (the client's own, or sourced
+    // privately) has nothing to deduct, so Inventory releasing it only marks the
+    // garment as done. Anything drawn from stock is released by /fabrics/allocate.
+    const releasingWithoutStock = entry.release === true;
+    if (releasingWithoutStock) {
+      if (!['inventory_manager', 'owner', 'admin'].includes(req.staff?.role)) {
+        return res.status(403).json({ success: false, message: 'Only Inventory, the Owner or Admin can release fabric' });
+      }
+      if (!clean.length || clean.some((line) => !line.clientSupplied)) {
+        return res.status(400).json({ success: false, message: 'Only client supplied or private supplied fabric can be released without stock' });
+      }
+    }
     // Production choosing fabric is a request: nothing leaves stock until the
     // Inventory Officer approves it by releasing it. Sending it records who
     // asked and what for, and tells Inventory there is something to look at.
@@ -3965,6 +4014,7 @@ router.patch('/jobs/:invoiceNumber/fabrics', requireRole('inventory_manager', 'p
       fabricId: first?.fabricId || '',
       fabricUnit: first?.unit || '',
       fabricUsage: first?.quantity || '',
+      ...(releasingWithoutStock ? { fabricAllocated: true, fabricAllocatedAt: new Date().toISOString(), fabricAllocations: [], fabricReleasedBy: req.staff?.displayName || '' } : {}),
       ...(askingForStock ? {
         fabricRequest: {
           status: 'Pending',
@@ -3981,6 +4031,11 @@ router.patch('/jobs/:invoiceNumber/fabrics', requireRole('inventory_manager', 'p
     ...sheet,
     items,
     fabrics: items.flatMap((item) => item.fabrics || []),
+    // Mirrored for the board, as /fabrics/allocate does: true once every garment
+    // with fabric chosen has had it released.
+    ...(requested.some((entry) => entry.release === true) ? {
+      fabricAllocated: items.every((entry) => entry.fabricAllocated || !(entry.fabrics || []).some((fabric) => fabric.fabricId || fabric.clientSupplied)),
+    } : {}),
     updatedAt: new Date().toISOString(),
   };
   await saveOrderSheet(invoice, nextSheet);
@@ -5625,30 +5680,23 @@ router.get('/stats/completed-jobs', requireRole('owner', 'admin'), asyncHandler(
   res.json({ success: true, data: { count: await countBetween(...windows[0]), previous: await countBetween(...windows[1]) } });
 }));
 
-router.get('/reports/end-of-period', asyncHandler(async (req, res) => {
-  const endDate = req.query.to ? new Date(`${req.query.to}T23:59:59.999Z`) : new Date();
-  const startDate = req.query.from
-    ? new Date(`${req.query.from}T00:00:00.000Z`)
-    : new Date(Date.UTC(endDate.getUTCFullYear(), endDate.getUTCMonth(), 1));
-  if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime()) || startDate > endDate) {
-    return res.status(400).json({ success: false, message: 'Select a valid report date range' });
-  }
+// Reports and the Overview both read their Total Revenue and Total Invoice from
+// here, so the two pages cannot disagree: the same invoices, the same payments,
+// the same day boundaries. A day means that day in Lagos (UTC+1), which is where
+// the shop is, not the UTC day; a full timestamp is taken as given.
+// Added up in a different order the same amounts can differ in the last digit.
+const roundMoney = (value) => Math.round(value * 100) / 100;
 
-  const periodWhere = { createdAt: { [db.Sequelize.Op.between]: [startDate, endDate] } };
-  const [invoices, allocations, inventory, staffUsers] = await Promise.all([
-    SentInvoice.findAll({ where: periodWhere, order: [['createdAt', 'DESC']] }),
-    InventoryAllocation.findAll({ where: periodWhere, order: [['createdAt', 'DESC']] }),
-    Fabric.findAll({ order: [['name', 'ASC']] }),
-    StaffUser.findAll({ attributes: ['id', 'role', 'status', 'createdAt'] }),
-  ]);
+const periodBound = (value, endOfDay) => {
+  if (!value) return null;
+  const text = String(value);
+  const at = /^\d{4}-\d{2}-\d{2}$/.test(text)
+    ? new Date(`${text}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}+01:00`)
+    : new Date(text);
+  return Number.isNaN(at.getTime()) ? null : at;
+};
 
-  const totalInvoiced = invoices.reduce((sum, invoice) => sum + Number(invoice.total || 0), 0);
-  // Revenue is money received, not money invoiced: the payments Accounts have
-  // approved that were recorded in the period, whichever invoice they belong to
-  // and whenever that invoice was raised. Unpaid balances, payments awaiting
-  // review, flagged payments and payments on rejected invoices are not revenue. An older invoice with no itemised payments counts what it has paid
-  // on the day it was raised. The amounts are summed in the database so the
-  // payment evidence images are never loaded for a figure.
+const revenueReceivedBetween = async (startDate, endDate) => {
   const [[revenueRow]] = await db.sequelize.query(
     `SELECT COALESCE(SUM(amount), 0)::float AS total FROM (
        SELECT CASE WHEN (e->>'amount') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (e->>'amount')::numeric ELSE 0 END AS amount
@@ -5670,7 +5718,117 @@ router.get('/reports/end-of-period', asyncHandler(async (req, res) => {
      ) received`,
     { replacements: { start: startDate, end: endDate } }
   );
-  const totalRevenue = Number(revenueRow?.total || 0);
+  return roundMoney(Number(revenueRow?.total || 0));
+};
+
+const invoicedBetween = async (startDate, endDate) => {
+  const rows = await SentInvoice.findAll({
+    where: { createdAt: { [db.Sequelize.Op.between]: [startDate, endDate] } },
+    attributes: ['total'],
+  });
+  return { invoiceCount: rows.length, totalInvoiced: roundMoney(rows.reduce((sum, invoice) => sum + Number(invoice.total || 0), 0)) };
+};
+
+const FAR_PAST = new Date('2000-01-01T00:00:00.000Z');
+const periodFigures = async (start, end) => {
+  const startDate = start || FAR_PAST;
+  const endDate = end || new Date();
+  const [invoiced, totalRevenue] = await Promise.all([invoicedBetween(startDate, endDate), revenueReceivedBetween(startDate, endDate)]);
+  return { ...invoiced, totalRevenue };
+};
+
+router.get('/stats/period-figures', requireRole('owner', 'admin', 'accounts'), asyncHandler(async (req, res) => {
+  const start = periodBound(req.query.from, false);
+  const end = periodBound(req.query.to, true);
+  if (start && end && start > end) return res.status(400).json({ success: false, message: 'Select a valid date range' });
+  const prevStart = periodBound(req.query.prevFrom, false);
+  const prevEnd = periodBound(req.query.prevTo, true);
+  res.json({
+    success: true,
+    data: {
+      current: await periodFigures(start, end),
+      previous: prevStart && prevEnd ? await periodFigures(prevStart, prevEnd) : null,
+    },
+  });
+}));
+
+// On Time when an order was marked ready on or before the delivery date the Store
+// Manager chose, Delayed when after it. Days are Lagos days, like every report.
+// Nothing here reads the tailor's due date: tailors are measured separately.
+const lagosDay = (value) => {
+  const at = new Date(value);
+  return Number.isNaN(at.getTime()) ? '' : new Date(at.getTime() + 3600000).toISOString().slice(0, 10);
+};
+const leadTimeStatusOf = (delivery, readyAt) => {
+  const due = String(delivery || '').slice(0, 10);
+  const ready = readyAt ? lagosDay(readyAt) : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(due) || !ready) return null;
+  return ready <= due ? 'On Time' : 'Delayed';
+};
+
+// Lead-time performance by store, over orders the Production Manager has marked
+// ready. Owner and Admin see every store; a Store Manager only their own.
+router.get('/stats/lead-time', requireRole('owner', 'admin', 'store_manager'), asyncHandler(async (req, res) => {
+  // A Store Manager is held to their own store, as everywhere else; one whose
+  // account covers every store (store "all") is not held to one.
+  const ownStore = req.staff?.role === 'store_manager' && req.staff.store && req.staff.store !== 'all' ? req.staff.store : null;
+  const start = periodBound(req.query.from, false);
+  const end = periodBound(req.query.to, true);
+  const [rows] = await db.sequelize.query(
+    `SELECT s."store" AS store,
+            s."payload"->'orderSheet'->>'delivery' AS delivery,
+            s."payload"->>'deliveryDate' AS "invoiceDelivery",
+            s."payload"->'orderSheet'->>'readyAt' AS "readyAt"
+     FROM "SentInvoices" s
+     WHERE (s."payload"->'orderSheet'->>'status') IN (:states)
+       AND (s."payload"->'orderSheet'->>'readyAt') ~ '^\\d{4}-\\d{2}-\\d{2}'
+       AND (s."payload"->>'archivedAt') IS NULL
+       AND (s."payload"->'orderSheet'->>'archivedAt') IS NULL
+       ${ownStore ? 'AND s."store" = :ownStore' : ''}`,
+    { replacements: { states: FINISHED_SHEET_STATES, ...(ownStore ? { ownStore } : {}) } }
+  );
+  const byStore = new Map((ownStore ? [ownStore] : storeKeys()).map((key) => [key, { store: key, name: storeShortLabel(key), ready: 0, onTime: 0, delayed: 0 }]));
+  for (const row of rows) {
+    const readyAt = new Date(row.readyAt);
+    if ((start && readyAt < start) || (end && readyAt > end)) continue;
+    const status = leadTimeStatusOf(row.delivery || row.invoiceDelivery, row.readyAt);
+    // An order with no delivery date has nothing to be late against.
+    if (!status) continue;
+    const entry = byStore.get(row.store) || { store: row.store, name: storeShortLabel(row.store), ready: 0, onTime: 0, delayed: 0 };
+    entry.ready += 1;
+    if (status === 'On Time') entry.onTime += 1; else entry.delayed += 1;
+    byStore.set(row.store, entry);
+  }
+  const percent = (part, whole) => (whole ? Math.round((part / whole) * 1000) / 10 : null);
+  const stores = [...byStore.values()].map((entry) => ({ ...entry, onTimePercent: percent(entry.onTime, entry.ready), delayedPercent: percent(entry.delayed, entry.ready) }));
+  const total = stores.reduce((sum, entry) => ({ ready: sum.ready + entry.ready, onTime: sum.onTime + entry.onTime, delayed: sum.delayed + entry.delayed }), { ready: 0, onTime: 0, delayed: 0 });
+  res.json({ success: true, data: { stores, total: { ...total, onTimePercent: percent(total.onTime, total.ready), delayedPercent: percent(total.delayed, total.ready) } } });
+}));
+
+router.get('/reports/end-of-period', asyncHandler(async (req, res) => {
+  const endDate = (req.query.to && periodBound(req.query.to, true)) || new Date();
+  const startDate = (req.query.from && periodBound(req.query.from, false))
+    || new Date(Date.UTC(endDate.getUTCFullYear(), endDate.getUTCMonth(), 1));
+  if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime()) || startDate > endDate) {
+    return res.status(400).json({ success: false, message: 'Select a valid report date range' });
+  }
+
+  const periodWhere = { createdAt: { [db.Sequelize.Op.between]: [startDate, endDate] } };
+  const [invoices, allocations, inventory, staffUsers] = await Promise.all([
+    SentInvoice.findAll({ where: periodWhere, order: [['createdAt', 'DESC']] }),
+    InventoryAllocation.findAll({ where: periodWhere, order: [['createdAt', 'DESC']] }),
+    Fabric.findAll({ order: [['name', 'ASC']] }),
+    StaffUser.findAll({ attributes: ['id', 'role', 'status', 'createdAt'] }),
+  ]);
+
+  const totalInvoiced = roundMoney(invoices.reduce((sum, invoice) => sum + Number(invoice.total || 0), 0));
+  // Revenue is money received, not money invoiced: the payments Accounts have
+  // approved that were recorded in the period, whichever invoice they belong to
+  // and whenever that invoice was raised. Unpaid balances, payments awaiting
+  // review, flagged payments and payments on rejected invoices are not revenue. An older invoice with no itemised payments counts what it has paid
+  // on the day it was raised. The amounts are summed in the database so the
+  // payment evidence images are never loaded for a figure.
+  const totalRevenue = await revenueReceivedBetween(startDate, endDate);
   const fullyPaid = invoices.filter((invoice) => invoice.paymentStatus === 'fully_paid');
   const partiallyPaid = invoices.filter((invoice) => invoice.paymentStatus === 'partial_paid');
   const approved = invoices.filter((invoice) => invoice.payload?.accountApprovalStatus === 'Approved');

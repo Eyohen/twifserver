@@ -266,7 +266,10 @@ const createTwifInvoiceHtml = ({
 
               <div style="height:2px;background:#202020;margin:8px 0 24px;"></div>
 
-              <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+              <!-- The notes and the totals, with the Balance Due box, stay on one page: the
+                   PDF is cut into pages and a cut through this block sliced the Balance
+                   Due box in two. -->
+              <table data-keep-together="true" role="presentation" width="100%" cellspacing="0" cellpadding="0" style="page-break-inside:avoid;break-inside:avoid;">
                 <tr>
                   <td style="width:48%;vertical-align:top;">
                     <h3 style="margin:0 0 16px;color:#2a2a2a;font-size:16px;letter-spacing:.08em;text-transform:uppercase;">Other Notes</h3>
