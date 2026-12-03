@@ -29,6 +29,12 @@ module.exports = (sequelize, DataTypes) => {
       type: DataTypes.DATE,
       allowNull: false,
     },
+    // Shop names by Shopify location id, learned from orders and kept so each shop
+    // is only looked up once. { "114991300898": "Abuja Maitama" }
+    locationNames: {
+      type: DataTypes.JSONB,
+      allowNull: true,
+    },
   }, {
     tableName: 'ShopifyStores',
     timestamps: true,

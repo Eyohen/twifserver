@@ -73,22 +73,71 @@ const channelLabel = (name) => {
   return CHANNELS[key] || key.replace(/_/g, ' ').replace(/^./, (letter) => letter.toUpperCase());
 };
 
-const locationCache = { at: 0, names: new Map() };
-const locationNameOf = async (locationId) => {
-  if (!locationId) return '';
-  if (Date.now() - locationCache.at > 10 * 60 * 1000) {
-    locationCache.at = Date.now();
-    try {
-      const Encryption = require('../utils/encryption');
-      const { fetchPage } = require('../utils/shopifyClient');
-      const store = await db.ShopifyStore.findOne({ where: { shopDomain: process.env.SHOPIFY_SHOP_DOMAIN || '' } });
-      if (store?.accessTokenEncrypted) {
-        const { items } = await fetchPage({ shop: store.shopDomain, accessToken: Encryption.decryptApiKey(store.accessTokenEncrypted), resource: 'locations' });
-        locationCache.names = new Map(items.map((location) => [String(location.id), String(location.name || '')]));
-      }
-    } catch { /* the permission may not have been granted; the channel is shown alone */ }
+// Shop names by Shopify location id. Shopify only hands out location names to apps
+// holding the read_locations permission, so a name is taken from the one place an
+// order states it without that: its activity timeline, where a fulfilment reads
+// "…fulfilled from Abuja Maitama." The result is kept on the store record, so each
+// shop is looked up once and never again. If the permission is ever granted, the
+// locations list is used first.
+const fulfilledFrom = (message) => {
+  const text = String(message || '').replace(/<[^>]+>/g, '');
+  if (!/fulfilled/i.test(text)) return '';
+  const match = text.match(/\bfrom (.+?)\.?\s*$/i);
+  return match ? match[1].trim() : '';
+};
+
+const unresolved = new Map();   // location id -> when it was last tried and not found
+const inFlight = new Map();     // location id -> the lookup already under way
+const RETRY_AFTER = 10 * 60 * 1000;
+
+const lookUpLocationName = async (locationId) => {
+  const Encryption = require('../utils/encryption');
+  const { fetchPage, fetchOrderEvents } = require('../utils/shopifyClient');
+  const store = await db.ShopifyStore.findOne({ where: { shopDomain: process.env.SHOPIFY_SHOP_DOMAIN || '' } });
+  if (!store?.accessTokenEncrypted) return '';
+  const names = { ...(store.locationNames || {}) };
+  if (names[locationId]) return names[locationId];
+  const accessToken = Encryption.decryptApiKey(store.accessTokenEncrypted);
+  let found = '';
+
+  try {
+    const { items } = await fetchPage({ shop: store.shopDomain, accessToken, resource: 'locations' });
+    items.forEach((location) => { names[String(location.id)] = String(location.name || ''); });
+    found = names[locationId] || '';
+  } catch { /* no read_locations permission: the order timeline is used instead */ }
+
+  if (!found) {
+    const candidates = await ShopifyOrder.findAll({
+      where: db.Sequelize.where(db.sequelize.literal('"details"->>\'locationId\''), String(locationId)),
+      attributes: ['shopifyOrderId'],
+      order: [['placedAt', 'DESC']],
+      limit: 4,
+    });
+    for (const candidate of candidates) {
+      try {
+        const messages = await fetchOrderEvents({ shop: store.shopDomain, accessToken, orderId: candidate.shopifyOrderId });
+        found = messages.map(fulfilledFrom).find(Boolean) || '';
+        if (found) { names[locationId] = found; break; }
+      } catch { /* try the next order */ }
+    }
   }
-  return locationCache.names.get(String(locationId)) || '';
+
+  if (found) await store.update({ locationNames: names });
+  return found;
+};
+
+const locationNameOf = async (locationId) => {
+  const id = String(locationId || '');
+  if (!id) return '';
+  const known = (await db.ShopifyStore.findOne({ where: { shopDomain: process.env.SHOPIFY_SHOP_DOMAIN || '' }, attributes: ['locationNames'] }))?.locationNames?.[id];
+  if (known) return known;
+  if (unresolved.has(id) && Date.now() - unresolved.get(id) < RETRY_AFTER) return '';
+  if (!inFlight.has(id)) {
+    inFlight.set(id, lookUpLocationName(id)
+      .catch(() => '')
+      .then((name) => { if (!name) unresolved.set(id, Date.now()); else unresolved.delete(id); inFlight.delete(id); return name; }));
+  }
+  return inFlight.get(id);
 };
 
 // The store as shown on an order: null for an order synced before its details were

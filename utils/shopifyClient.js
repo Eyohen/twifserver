@@ -85,6 +85,20 @@ const fetchPage = async ({ shop, accessToken, resource, pageInfo, limit = 250, f
   return { items: response.data[resource] || [], nextPageInfo: nextMatch ? nextMatch[1] : null };
 };
 
+// The activity messages on one order. They are readable with the read_orders
+// permission the app already has, and a fulfilment entry names the shop it was
+// fulfilled from ("Shopify marked 3 items as fulfilled from Abuja Maitama."),
+// which is how a shop's name is learned without the read_locations permission.
+const fetchOrderEvents = async ({ shop, accessToken, orderId, apiVersion = API_VERSION }) => {
+  if (!isValidShopDomain(shop)) throw new Error(`"${shop}" is not a valid Shopify shop domain.`);
+  const response = await axios.post(`${shopBase(shop)}/admin/api/${apiVersion}/graphql.json`, {
+    query: 'query($id: ID!){ order(id:$id){ events(first:25){ nodes{ message } } } }',
+    variables: { id: `gid://shopify/Order/${orderId}` },
+  }, { headers: { 'X-Shopify-Access-Token': accessToken, 'Content-Type': 'application/json' }, timeout: 15000 });
+  const nodes = response.data?.data?.order?.events?.nodes || [];
+  return nodes.map((node) => String(node.message || ''));
+};
+
 const fetchCustomersPage = async (options) => {
   const { items, nextPageInfo } = await fetchPage({ ...options, resource: 'customers' });
   return { customers: items, nextPageInfo };
@@ -133,6 +147,7 @@ module.exports = {
   buildAuthorizeUrl,
   exchangeCodeForToken,
   fetchPage,
+  fetchOrderEvents,
   fetchCustomersPage,
   fetchOrdersPage,
   registerWebhook,
