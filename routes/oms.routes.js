@@ -2117,9 +2117,12 @@ router.get('/invoices/sent', asyncHandler(async (req, res) => {
       : `("SentInvoice"."payload"->>'archivedAt') IS NULL`)],
   };
   let rows;
-  if (req.staff?.role === 'accounts') {
-    // Accounts rank invoices by payment activity, not by the row's updatedAt,
-    // which an order sheet or production change also moves. The database cannot
+  // The people who raise, oversee and account for invoices see them ranked by
+  // payment activity. Production roles keep the row's own last-saved order, which
+  // is what their job lists follow.
+  if (['accounts', 'store_manager', 'admin', 'owner'].includes(req.staff?.role)) {
+    // Ranked by payment activity, not by the row's updatedAt, which an order
+    // sheet or production change also moves. The database cannot
     // order by that, so the payment stamps alone are read (small, with no
     // images), ranked here, and only the top 100 loaded in full.
     const stampAttributes = ['id', 'createdAt', 'updatedAt', [db.sequelize.literal(`jsonb_build_object(
