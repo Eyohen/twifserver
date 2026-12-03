@@ -119,7 +119,7 @@ const upsertShopifyOrderFromShopify = async (shopifyOrder, customerId) => {
   const [order] = await ShopifyOrder.findOrCreate({
     where: { shopifyOrderId },
     defaults: {
-      customerId,
+      customerId: customerId || null,
       shopifyOrderId,
       orderNumber: shopifyOrder.name
         || (shopifyOrder.order_number != null ? String(shopifyOrder.order_number) : null),
@@ -134,7 +134,7 @@ const upsertShopifyOrderFromShopify = async (shopifyOrder, customerId) => {
   });
 
   await order.update({
-    customerId,
+    customerId: customerId || order.customerId,
     financialStatus: shopifyOrder.financial_status || order.financialStatus,
     fulfillmentStatus: shopifyOrder.fulfillment_status || order.fulfillmentStatus,
     total: shopifyOrder.total_price != null ? Number(shopifyOrder.total_price) : order.total,
@@ -200,11 +200,11 @@ const runImport = async ({ shop, accessToken, fetchCustomersPage, fetchOrdersPag
       const page = await fetchOrdersPage({ shop, accessToken, pageInfo });
       for (const order of page.orders) {
         // Guest checkouts and POS orders with no phone number have nobody to attach to.
+        // Such an order is still kept, with no customer, so the figures count it.
         const owner = customerFromOrder(order);
-        if (!owner) { importState.skippedOrders += 1; continue; }
         try {
-          const customer = await findOrCreateCustomerFromShopify(owner.customer, { fallbackPhone: owner.fallbackPhone });
-          await upsertShopifyOrderFromShopify(order, customer.id);
+          const customer = owner ? await findOrCreateCustomerFromShopify(owner.customer, { fallbackPhone: owner.fallbackPhone }) : null;
+          await upsertShopifyOrderFromShopify(order, customer ? customer.id : null);
           importState.orders += 1;
         } catch (error) { noteFailure(`Order ${order.id}`, error); }
       }

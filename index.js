@@ -366,6 +366,15 @@ const startServer = async () => {
         console.log('Schema check: dropped NOT NULL on Customers.phone');
       }
 
+      // Orders with no customer (guest checkouts, counter sales without a phone
+      // number) are kept now, so ShopifyOrders.customerId may be empty. Loosening
+      // only, like the Customers.phone change above.
+      const shopifyOrdersTable = await queryInterface.describeTable('ShopifyOrders').catch(() => null);
+      if (shopifyOrdersTable?.customerId?.allowNull === false) {
+        await queryInterface.sequelize.query('ALTER TABLE "ShopifyOrders" ALTER COLUMN "customerId" DROP NOT NULL;');
+        console.log('Schema check: dropped NOT NULL on ShopifyOrders.customerId');
+      }
+
       // The Owner-protection trigger on StaffUsers ended in `RETURN NEW`, which
       // is NULL for a DELETE, and a NULL from a BEFORE trigger silently cancels
       // the delete: every staff deletion reported success and changed nothing.

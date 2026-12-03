@@ -14,7 +14,8 @@ module.exports = (sequelize, DataTypes) => {
     },
     customerId: {
       type: DataTypes.UUID,
-      allowNull: false,
+      // A guest or counter sale with no phone number has no customer to attach to.
+      allowNull: true,
     },
     shopifyOrderId: {
       type: DataTypes.STRING(40),

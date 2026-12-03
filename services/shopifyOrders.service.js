@@ -158,7 +158,13 @@ const summaryOf = (row) => ({
   itemCount: Array.isArray(row.details?.lineItems) ? row.details.lineItems.reduce((sum, item) => sum + Number(item.quantity || 0), 0) : null,
   customer: row.customer ? {
     id: row.customer.id, fullName: row.customer.fullName, phone: row.customer.phone, email: row.customer.email,
-  } : null,
+  } : {
+    // No customer record (a guest or counter sale): show what the order itself holds.
+    id: null,
+    fullName: row.details?.customerName || 'Guest',
+    phone: row.details?.phone || '',
+    email: row.details?.email || '',
+  },
 });
 
 const filtersWhere = ({ from, to, payment, fulfillment }) => {
@@ -189,7 +195,7 @@ const listOrders = async (query) => {
     const digits = search.replace(/\D/g, '');
     const matched = all.filter((row) => {
       if (String(row.orderNumber || '').toLowerCase().includes(needle.replace(/^#/, '')) || String(row.orderNumber || '').toLowerCase().includes(needle)) return true;
-      const customer = row.customer;
+      const customer = row.customer || { fullName: row.details?.customerName, email: row.details?.email, phone: row.details?.phone };
       if (customer && (String(customer.fullName || '').toLowerCase().includes(needle) || String(customer.email || '').toLowerCase().includes(needle))) return true;
       return digits.length >= 4 && customer && phoneKey(customer.phone).includes(digits.slice(-10));
     });
@@ -235,7 +241,7 @@ const metrics = async ({ from, to }) => {
   const sum = (list) => list.reduce((total, row) => total + Number(row.total || 0), 0);
 
   // New = a customer whose first Shopify order falls in the period.
-  const customerIds = [...new Set(live.map((row) => row.customerId))];
+  const customerIds = [...new Set(live.map((row) => row.customerId).filter(Boolean))];
   let newCustomers = 0;
   if (customerIds.length) {
     const firsts = await ShopifyOrder.findAll({

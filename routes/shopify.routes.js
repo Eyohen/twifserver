@@ -29,7 +29,9 @@ const shopifyOrders = require('../services/shopifyOrders.service');
 const router = express.Router();
 const { ShopifyStore, ShopifySyncEvent, Customer, ShopifyOrder } = db;
 
-const SCOPES = 'read_customers,read_orders';
+// read_all_orders lifts Shopify's limit of only the last 60 days of orders; without
+// it, "This year" and "All time" cannot reach back further than that.
+const SCOPES = process.env.SHOPIFY_SCOPES || 'read_customers,read_orders,read_all_orders';
 
 const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
@@ -200,21 +202,12 @@ router.post('/webhooks/customers', requireWebhookSignature, asyncHandler(async (
 router.post('/webhooks/orders', requireWebhookSignature, asyncHandler(async (req, res) => {
   const payload = req.body;
   // A guest checkout has no Shopify customer; it is attached by the phone number
-  // on the order. With no number there is nobody to attach it to, so it is skipped.
+  // on the order. With no number there is nobody to attach it to, but the order
+  // is still kept so the sales figures are complete.
   const owner = customerFromOrder(payload);
-  if (!owner) {
-    await recordSyncEvent({
-      type: 'order',
-      shopifyId: payload.id != null ? String(payload.id) : null,
-      dedupeKey: req.shopifyDedupeKey,
-      result: 'skipped',
-      payloadSummary: 'Guest/POS order with no customer or phone number — skipped',
-    });
-    return res.status(200).send('ok');
-  }
   try {
-    const customer = await findOrCreateCustomerFromShopify(owner.customer, { fallbackPhone: owner.fallbackPhone });
-    const order = await upsertShopifyOrderFromShopify(payload, customer.id);
+    const customer = owner ? await findOrCreateCustomerFromShopify(owner.customer, { fallbackPhone: owner.fallbackPhone }) : null;
+    const order = await upsertShopifyOrderFromShopify(payload, customer ? customer.id : null);
     await recordSyncEvent({
       type: 'order',
       shopifyId: payload.id != null ? String(payload.id) : null,
