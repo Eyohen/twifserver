@@ -277,7 +277,7 @@ const metrics = async ({ from, to }) => {
     customers: customerIds.length,
     newCustomers,
     returningCustomers: customerIds.length - newCustomers,
-    topProducts: [...products.values()].sort((a, b) => b.quantity - a.quantity).slice(0, 5),
+    topProducts: [...products.values()].sort((a, b) => b.quantity - a.quantity).slice(0, 10),
     // Order details are only kept from the next sync on; until an order has been
     // synced again it has no items, and the product list says so rather than guess.
     ordersWithoutItems: live.filter((row) => !row.details?.lineItems).length,

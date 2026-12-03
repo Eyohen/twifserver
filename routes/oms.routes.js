@@ -2141,10 +2141,28 @@ router.get('/invoices/sent', asyncHandler(async (req, res) => {
       : `("SentInvoice"."payload"->>'archivedAt') IS NULL`)],
   };
   let rows;
+  // The production board is built from every order that has an order sheet, not
+  // from the latest hundred invoices. Owner, Admin and the Production Manager are
+  // all given the same complete set, so they see the same jobs and the same
+  // counts whatever order those invoices are ranked in elsewhere.
+  const wantsProductionJobs = String(req.query.production || '') === 'true'
+    && ['owner', 'admin', 'production_manager', 'inventory_manager'].includes(req.staff?.role);
+  if (wantsProductionJobs) {
+    rows = await SentInvoice.findAll({
+      where: {
+        ...where,
+        [Op.and]: [
+          ...where[Op.and],
+          db.sequelize.literal(`("SentInvoice"."payload"->'orderSheet'->>'status') IS NOT NULL`),
+        ],
+      },
+      order: [['updatedAt', 'DESC'], ['createdAt', 'DESC']],
+      limit: 2000,
+    });
   // The people who raise, oversee and account for invoices see them ranked by
   // payment activity. Production roles keep the row's own last-saved order, which
   // is what their job lists follow.
-  if (['accounts', 'store_manager', 'admin', 'owner'].includes(req.staff?.role)) {
+  } else if (['accounts', 'store_manager', 'admin', 'owner'].includes(req.staff?.role)) {
     // Ranked by payment activity, not by the row's updatedAt, which an order
     // sheet or production change also moves. The database cannot
     // order by that, so the payment stamps alone are read (small, with no
@@ -3381,6 +3399,29 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
           ? item.departments.filter((department) => myDepartments.includes(department)) : [];
         const owns = ownedDepartments.length && Array.isArray(item.tailors) && item.tailors.includes(req.staff.displayName);
         if (!owns) return item;
+        // Where an item's pieces are shared among tailors, each one's finish is
+        // recorded on its own, and a department is only ready once every tailor
+        // given a share of it has finished theirs. One tailor finishing early
+        // therefore neither completes the department for the others nor takes
+        // their time.
+        const myShares = Array.isArray(item.tailorAssignments)
+          ? item.tailorAssignments.filter((line) => line.tailor === req.staff.displayName && ownedDepartments.includes(line.department))
+          : [];
+        if (myShares.length) {
+          const tailorReadyAt = { ...(item.tailorReadyAt || {}) };
+          if (!tailorReadyAt[req.staff.displayName]) tailorReadyAt[req.staff.displayName] = markedReadyAt;
+          const withTailor = {
+            ...item,
+            tailorReadyAt,
+            tailorReadyBy: { ...(item.tailorReadyBy || {}), [req.staff.displayName]: item.tailorReadyBy?.[req.staff.displayName] || req.staff.displayName },
+          };
+          const wholeDepartments = [...new Set(myShares.map((line) => line.department))]
+            .filter((department) => item.tailorAssignments.filter((line) => line.department === department).every((line) => tailorReadyAt[line.tailor]));
+          departmentsJustReady.push(...wholeDepartments
+            .filter((department) => !item.departmentReady?.[department])
+            .map((department) => ({ department, item: item.item || 'an item' })));
+          return markDepartments(withTailor, wholeDepartments);
+        }
         departmentsJustReady.push(...ownedDepartments
           .filter((department) => !item.departmentReady?.[department])
           .map((department) => ({ department, item: item.item || 'an item' })));
@@ -3927,7 +3968,7 @@ router.delete('/invoices/:invoiceNumber', requireRole('owner', 'admin'), asyncHa
 // trousers are rarely the same pair of hands — so assignment is per item and
 // holds a list. The top-level tailor is kept in step with the first of them,
 // because the board and the tracking page were built around a single name.
-const MAX_TAILORS_PER_ITEM = 4;
+const MAX_TAILORS_PER_ITEM = 10;
 
 const orderSheetOf = (invoice) => (invoice.payload || {}).orderSheet || {};
 
@@ -4134,7 +4175,22 @@ router.patch('/jobs/:invoiceNumber/assignments', requireRole('production_manager
     if (!Number.isInteger(index) || index < 0 || index >= items.length) {
       return res.status(400).json({ success: false, message: `There is no item ${index + 1} on this order` });
     }
-    const names = [...new Set((entry.tailors || []).map((name) => String(name).trim()).filter(Boolean))];
+    // Either the new form (a list of { tailor, department, pieces, dueDate }, so
+    // an item's pieces can be shared among tailors, each with a date of their
+    // own) or the older one (just names).
+    const departmentsOfItem = Array.isArray(items[index].departments) ? items[index].departments : [];
+    const itemPieces = Math.max(1, Math.floor(Number(items[index].pieces) || 1));
+    const assignments = Array.isArray(entry.tailorAssignments)
+      ? entry.tailorAssignments.map((line) => ({
+        tailor: String(line?.tailor || '').trim(),
+        department: String(line?.department || '').trim(),
+        pieces: line?.pieces === undefined || line?.pieces === null || line?.pieces === '' ? null : Number(line.pieces),
+        dueDate: /^\d{4}-\d{2}-\d{2}$/.test(String(line?.dueDate || '')) ? String(line.dueDate) : '',
+      })).filter((line) => line.tailor)
+      : null;
+    const names = assignments
+      ? [...new Set(assignments.map((line) => line.tailor))]
+      : [...new Set((entry.tailors || []).map((name) => String(name).trim()).filter(Boolean))];
     if (names.length > MAX_TAILORS_PER_ITEM) {
       return res.status(400).json({
         success: false,
@@ -4151,19 +4207,60 @@ router.patch('/jobs/:invoiceNumber/assignments', requireRole('production_manager
         attributes: ['displayName', 'tailorDepartment', 'tailorDepartments'],
       });
       const byName = new Map(staffTailors.map((tailor) => [tailor.displayName, tailor]));
-      const invalid = names.find((name) => !byName.has(name) || !departments.some((department) => tailorDepartmentsOf(byName.get(name)).includes(department)));
+      const invalid = assignments
+        ? assignments.find((line) => !departments.includes(line.department)
+          || !byName.has(line.tailor) || !tailorDepartmentsOf(byName.get(line.tailor)).includes(line.department))
+        : names.find((name) => !byName.has(name) || !departments.some((department) => tailorDepartmentsOf(byName.get(name)).includes(department)));
       if (invalid) {
-        return res.status(400).json({ success: false, message: `${invalid} is not an active tailor in this item's department` });
+        const who = assignments ? invalid.tailor : invalid;
+        return res.status(400).json({ success: false, message: `${who} is not an active tailor in this item's department` });
       }
     }
+    if (assignments) {
+      // The pieces handed to tailors in one department can never come to more than
+      // the item has. Each department is counted on its own, because a two-piece
+      // suit's jacket and trouser tailors each make all of its pieces.
+      for (const department of departmentsOfItem) {
+        const lines = assignments.filter((line) => line.department === department);
+        if (new Set(lines.map((line) => line.tailor)).size !== lines.length) {
+          return res.status(400).json({ success: false, message: `A tailor is listed twice for item ${index + 1}` });
+        }
+        for (const line of lines) {
+          if (line.pieces === null) {
+            if (lines.length > 1) {
+              return res.status(400).json({ success: false, message: `Say how many pieces ${line.tailor} is making` });
+            }
+            line.pieces = itemPieces;
+          }
+          if (!Number.isInteger(line.pieces) || line.pieces < 1) {
+            return res.status(400).json({ success: false, message: `${line.tailor}'s pieces must be a whole number of at least 1` });
+          }
+        }
+        const total = lines.reduce((sum, line) => sum + line.pieces, 0);
+        if (total > itemPieces) {
+          return res.status(400).json({
+            success: false,
+            message: `The pieces assigned come to ${total}, but ${items[index].item || `item ${index + 1}`} has only ${itemPieces}`,
+          });
+        }
+      }
+    }
+    const { tailorAssignments: previousAssignments, ...itemWithoutAssignments } = items[index];
     items[index] = {
-      ...items[index],
+      ...(assignments ? items[index] : itemWithoutAssignments),
       tailors: names,
-      ...(entry.tailorDueDate !== undefined ? { tailorDueDate: entry.tailorDueDate } : {}),
+      ...(assignments ? {
+        tailorAssignments: assignments,
+        // Every tailor works to their own date now; the garment-wide and
+        // per-department dates are no longer used for this item.
+        tailorDueDate: '',
+        tailorDueDates: {},
+      } : {}),
+      ...(!assignments && entry.tailorDueDate !== undefined ? { tailorDueDate: entry.tailorDueDate } : {}),
       // A date for each department, so every tailor on a garment keeps a
       // deadline of their own. Only the garment's own departments, and only
       // real dates, are kept; there is no limit tied to the delivery date.
-      ...(entry.tailorDueDates && typeof entry.tailorDueDates === 'object' && !Array.isArray(entry.tailorDueDates) ? {
+      ...(!assignments && entry.tailorDueDates && typeof entry.tailorDueDates === 'object' && !Array.isArray(entry.tailorDueDates) ? {
         tailorDueDates: Object.fromEntries(Object.entries(entry.tailorDueDates)
           .filter(([department, date]) => (Array.isArray(items[index].departments) ? items[index].departments : []).includes(department)
             && /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')))),
@@ -4202,7 +4299,7 @@ router.patch('/jobs/:invoiceNumber/assignments', requireRole('production_manager
     tailors: everyone,
     // Each item carries its own due date; the order-level one is the earliest
     // of them, for the board and any older reader of the single field.
-    tailorDueDate: items.flatMap((item) => [item.tailorDueDate, ...Object.values(item.tailorDueDates || {})]).filter(Boolean).sort()[0] || sheet.tailorDueDate || '',
+    tailorDueDate: items.flatMap((item) => [item.tailorDueDate, ...Object.values(item.tailorDueDates || {}), ...(item.tailorAssignments || []).map((line) => line.dueDate)]).filter(Boolean).sort()[0] || sheet.tailorDueDate || '',
     // Taking the last tailor off puts the order back to waiting for one, so
     // it reads "Ready to Assign" again and the store can still edit it.
     status: everyone.length && sheet.status === 'Order Sheet Confirmed'
@@ -5625,7 +5722,14 @@ router.get('/tailor-targets/me/jobs', requireRole('tailor'), asyncHandler(async 
         departmentFields: Object.fromEntries(worked.filter((department) => item.departmentFields?.[department]).map((department) => [department, item.departmentFields[department]])),
         // The date for the departments this tailor worked: their own where
         // Production gave one, otherwise the garment's.
-        tailorDueDate: worked.map((department) => item.tailorDueDates?.[department] || item.tailorDueDate || '').filter(Boolean).sort()[0] || item.tailorDueDate || '',
+        // The tailor's own date where the item's pieces were shared out, otherwise
+        // the department's, then the garment's.
+        tailorDueDate: (Array.isArray(item.tailorAssignments) && item.tailorAssignments.some((line) => line.tailor === name)
+          ? item.tailorAssignments.filter((line) => line.tailor === name).map((line) => line.dueDate).filter(Boolean).sort()[0] || ''
+          : '')
+          || worked.map((department) => item.tailorDueDates?.[department] || item.tailorDueDate || '').filter(Boolean).sort()[0] || item.tailorDueDate || '',
+        myPieces: (Array.isArray(item.tailorAssignments) ? item.tailorAssignments.filter((line) => line.tailor === name).reduce((sum, line) => sum + (Number(line.pieces) || 0), 0) : 0) || undefined,
+        tailorReadyAt: item.tailorReadyAt?.[name] || undefined,
       };
     };
     const lines = shown.length ? shown.map(shape) : [shape({ ...sheet, departments: sheet.departments, tailorDueDate: sheet.tailorDueDate })];
