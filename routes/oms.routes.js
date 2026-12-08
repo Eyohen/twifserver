@@ -2861,7 +2861,9 @@ router.patch('/invoices/:invoiceNumber/payment', requireRole('accounts', 'owner'
     paidOn = typed;
   }
 
-  const isPaymentReviewer = ['accounts', 'owner', 'admin'].includes(req.staff.role);
+  // Every payment goes to Accounts. Only a payment Accounts record themselves is already reviewed:
+  // the Store Manager, Admin and Owner add payments, and the Accountant approves them.
+  const isPaymentReviewer = req.staff.role === 'accounts';
   const totalPaid = alreadyPaid + amount;
   const paymentStatus = totalPaid <= 0 ? 'unpaid' : totalPaid >= payable ? 'fully_paid' : 'partial_paid';
   const method = String(req.body?.method || payload.paymentMethod || 'transfer');
@@ -2908,9 +2910,8 @@ router.patch('/invoices/:invoiceNumber/payment', requireRole('accounts', 'owner'
       recordedAt: new Date().toISOString(),
       ...(paidOn ? { paidOn } : {}),
       // Each payment waits for Accounts on its own, apart from the invoice's
-      // own review and from every other payment. Accounts, the Owner and the
-      // Admin are the reviewers, so a payment they record themselves is already
-      // reviewed. Payments from before this existed carry no status and are
+      // own review and from every other payment. Accounts are the reviewers, so a
+      // payment they record themselves is already reviewed. Payments from before this existed carry no status and are
       // covered by the invoice's decision.
       ...(amount > 0 ? (isPaymentReviewer ? {
         reviewStatus: 'Approved',
@@ -3059,6 +3060,14 @@ router.post('/tracking/order-sheet', asyncHandler(async (req, res) => {
 
   if (req.staff?.role === 'store_manager' && req.staff.store !== 'all' && invoice.store !== req.staff.store) {
     return res.status(403).json({ success: false, message: 'You may only create order sheets for your assigned store.' });
+  }
+
+  // One order sheet to an invoice. A second request used to overwrite the first
+  // without a word; changing an existing sheet is the PATCH below. A sheet that
+  // was removed (archived) leaves the invoice free for a new one.
+  const existingSheet = invoice.payload?.orderSheet;
+  if (existingSheet && !existingSheet.archivedAt && existingSheet.status) {
+    return res.status(409).json({ success: false, message: `${invoice.invoiceNumber} already has an order sheet. Open that one to change it.` });
   }
 
   // The interface blocks this too, but a rule only the screen applies is a
@@ -5682,7 +5691,12 @@ router.get('/tailor-targets/me', requireRole('tailor'), asyncHandler(async (req,
 // What a tailor did in one week: the jobs counted in that week's figure, with the
 // order, the department they worked and when it was finished. Only their own.
 // The customer's delivery date is left out; it is not the tailor's to see.
-router.get('/tailor-targets/me/jobs', requireRole('tailor'), asyncHandler(async (req, res) => {
+router.get('/tailor-targets/me/jobs', requireRole('tailor', 'owner', 'admin', 'production_manager'), asyncHandler(async (req, res) => {
+  // A tailor reads their own. The people who manage tailors read the one they name.
+  const tailorStaff = req.staff.role === 'tailor'
+    ? req.staff
+    : (/^[0-9a-f-]{36}$/i.test(String(req.query.staffId || '')) ? await StaffUser.findOne({ where: { id: String(req.query.staffId), role: 'tailor' } }) : null);
+  if (!tailorStaff) return res.status(404).json({ success: false, message: 'Tailor not found' });
   const now = new Date();
   const currentWeek = tailorTargets.weekStartOf(now);
   const asked = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.week || '')) ? tailorTargets.weekStartOf(new Date(`${req.query.week}T12:00:00Z`)) : currentWeek;
@@ -5693,8 +5707,8 @@ router.get('/tailor-targets/me/jobs', requireRole('tailor'), asyncHandler(async 
   const rangeTo = new Date(String(req.query.to || ''));
   const useRange = req.query.from && req.query.to && !Number.isNaN(rangeFrom.getTime()) && !Number.isNaN(rangeTo.getTime()) && rangeFrom <= rangeTo;
   const bounds = useRange ? { start: rangeFrom, end: rangeTo } : tailorTargets.weekBounds(weekStart);
-  const name = req.staff.displayName;
-  const mine = tailorDepartmentsOf(req.staff);
+  const name = tailorStaff.displayName;
+  const mine = tailorDepartmentsOf(tailorStaff);
 
   await tailorTargets.ensureReadyDates(db);
   const rows = await tailorTargets.jobsCompletedBy(db, name, bounds);
