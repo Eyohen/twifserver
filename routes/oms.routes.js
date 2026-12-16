@@ -2294,6 +2294,21 @@ const invoiceForStaff = (invoice, staff) => {
 // counts, while a store with fewer still saw them all.
 const INVOICE_LIST_LIMIT = 1000;
 
+// A payment receipt is a photograph kept inside the invoice record, and the list
+// never sends it (it reports only the name, type and size). Reading every one of
+// them out of the database just to throw them away made the lists slow, and the
+// more invoices a list holds the slower it got. The query leaves the picture out
+// instead. Rows read this way are for listing only: anything that saves a row
+// must read it again in full first, or the pictures would be saved over.
+const LIST_ATTRIBUTES = {
+  exclude: ['payload'],
+  include: [[db.sequelize.literal(`CASE WHEN jsonb_typeof("SentInvoice"."payload"->'paymentEvidence') = 'array'
+    THEN jsonb_set("SentInvoice"."payload", '{paymentEvidence}', COALESCE((
+      SELECT jsonb_agg(CASE WHEN jsonb_typeof(e) = 'object' THEN e - 'dataUrl' ELSE e END)
+      FROM jsonb_array_elements("SentInvoice"."payload"->'paymentEvidence') e), '[]'::jsonb))
+    ELSE "SentInvoice"."payload" END`), 'payload']],
+};
+
 router.get('/invoices/sent', asyncHandler(async (req, res) => {
   // A store manager assigned to a specific store sees only that store's
   // invoices; 'all' (and every other role) is unrestricted. Customers are
@@ -2324,6 +2339,7 @@ router.get('/invoices/sent', asyncHandler(async (req, res) => {
           db.sequelize.literal(`("SentInvoice"."payload"->'orderSheet'->>'status') IS NOT NULL`),
         ],
       },
+      attributes: LIST_ATTRIBUTES,
       order: [['updatedAt', 'DESC'], ['createdAt', 'DESC']],
       limit: 2000,
     });
@@ -2364,7 +2380,7 @@ router.get('/invoices/sent', asyncHandler(async (req, res) => {
       ranked = rankTop(await SentInvoice.findAll({ where, attributes: stampAttributes, raw: true }));
     }
     const rankedIds = ranked.slice(0, INVOICE_LIST_LIMIT).map((row) => row.id);
-    const full = await SentInvoice.findAll({ where: { id: rankedIds } });
+    const full = await SentInvoice.findAll({ where: { id: rankedIds }, attributes: LIST_ATTRIBUTES });
     const position = new Map(rankedIds.map((id, index) => [id, index]));
     rows = full.sort((a, b) => position.get(a.id) - position.get(b.id));
   } else {
@@ -2373,7 +2389,10 @@ router.get('/invoices/sent', asyncHandler(async (req, res) => {
       // Most recently updated first, so the 100 returned are the 100 most recently
       // touched — an old invoice that just had a payment must not fall off the list.
       order: [['updatedAt', 'DESC'], ['createdAt', 'DESC']],
-      limit: INVOICE_LIST_LIMIT,
+      attributes: LIST_ATTRIBUTES,
+      // Production, inventory and tailor accounts read their jobs from the
+      // production list; this one only has to stay light for them.
+      limit: 100,
     });
   }
   // Orders left reading "Assigned" after their tailor was taken off (before
@@ -2388,7 +2407,13 @@ router.get('/invoices/sent', asyncHandler(async (req, res) => {
   for (const row of rows) {
     const sheet = row.payload?.orderSheet;
     if (sheet?.status === 'Assigned' && nobodyAssigned(sheet)) {
-      await row.update({ payload: { ...row.payload, orderSheet: { ...sheet, status: 'Order Sheet Confirmed' } } });
+      // Read again in full: the listed row has no receipt photographs, and
+      // saving it would overwrite them.
+      const whole = await SentInvoice.findByPk(row.id);
+      if (whole) {
+        await whole.update({ payload: { ...whole.payload, orderSheet: { ...whole.payload?.orderSheet, status: 'Order Sheet Confirmed' } } });
+        row.payload = { ...row.payload, orderSheet: { ...sheet, status: 'Order Sheet Confirmed' } };
+      }
     }
   }
   const invoices = req.staff?.role === 'tailor'
