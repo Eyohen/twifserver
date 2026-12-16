@@ -29,6 +29,10 @@ const CHANNEL_BY_EVENT = {
   order_sheet_released: 'Orders',
   tailor_assigned: 'Production',
   order_ready: 'Production',
+  discount_approval_required: 'Invoices',
+  discount_decision: 'Invoices',
+  ready_for_collection: 'Orders',
+  order_collected: 'Orders',
   production_ready: 'Production',
   inventory_created: 'Inventory',
   inventory_edit_requested: 'Inventory',
@@ -43,6 +47,9 @@ const CHANNEL_BY_EVENT = {
   payment_review: 'Payments',
   payment_clarified: 'Payments',
   low_stock: 'Inventory',
+  staff_account_created: 'System',
+  staff_account_status: 'System',
+  staff_account_changed: 'System',
   customer_updated: 'System',
   customer_archived: 'System',
 };
@@ -67,13 +74,22 @@ const TITLE_BY_EVENT = {
   fabric_requested: 'Fabric awaiting Inventory approval',
   fabric_declined: 'Fabric declined by Inventory',
   job_comment: 'New comment on a job',
+  discount_approval_required: 'Discount approval required',
+  discount_decision: 'Discount decision',
+  ready_for_collection: 'Customer told their order is ready',
+  order_collected: 'Order collected',
   payment_recorded: 'Payment recorded',
   payment_review: 'Accounts reviewed a payment',
   payment_clarified: 'Payment clarification sent',
   low_stock: 'Low stock threshold reached',
+  staff_account_created: 'Staff account created',
+  staff_account_status: 'Staff account status changed',
+  staff_account_changed: 'Staff account changed',
   customer_updated: 'Customer profile updated',
   customer_archived: 'Customer profile archived',
 };
+
+const escapeHtmlText = (value) => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 const notifyRoles = (roles, message, metadata = {}) => Promise.all(
   roles.map((recipientRole) => OmsNotification.create({
@@ -770,6 +786,7 @@ const normalisedPaymentStatus = (value) => {
 // Production sets a job to In Progress when a tailor begins it; until then the
 // order has been received and nothing more.
 const customerTrackingStatus = (status) => {
+  if (status === 'Completed') return 'Collected';
   if (status === 'Ready' || status === 'Ready for Collection') return 'Ready for Collection';
   if (status === 'In Progress') return 'In Progress';
   return 'Order Received';
@@ -857,6 +874,7 @@ const formatSentInvoice = (invoice) => {
     paymentMethod: payload.paymentMethod ? paymentMethodLabel(payload.paymentMethod) : '—',
     orderStatus: (Number(invoice.total) <= 0 && ['Unpaid', 'Partial Paid'].includes(invoice.orderStatus)) ? 'Fully Paid' : (invoice.orderStatus || paymentStatusLabel(effectivePaymentStatus(invoice))),
     accountApprovalStatus: payload.accountApprovalStatus || 'Pending Accounts',
+    discountApproval: payload.discountApproval || null,
     accountApprovalNote: payload.accountApprovalNote || '',
     storeManagerClarification: payload.storeManagerClarification || '',
     storeManagerClarificationImages: clarificationImageMeta(payload.storeManagerClarificationImages),
@@ -1023,11 +1041,24 @@ const slugifyStoreKey = (value = '') => String(value)
   .replace(/(^-|-$)/g, '')
   .slice(0, 40);
 
+// A store's manager is one of the active Store Manager accounts, picked from the
+// staff list. A name nobody holds is refused, so the store never names someone who
+// does not exist.
+const storeManagerProblem = async (manager) => {
+  const name = String(manager || '').trim();
+  if (!name) return null;
+  const found = await StaffUser.findOne({ where: { displayName: name, role: 'store_manager', status: 'active' }, attributes: ['id'] });
+  return found ? null : `"${name}" is not an active Store Manager. Choose one from the list.`;
+};
+
 router.post('/stores', requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
   const { name, location, manager, phone, email, key: requestedKey } = req.body || {};
   if (!name || !String(name).trim()) {
     return res.status(400).json({ success: false, message: 'A store needs a name.' });
   }
+
+  const managerProblem = await storeManagerProblem(manager);
+  if (managerProblem) return res.status(400).json({ success: false, message: managerProblem });
 
   const key = slugifyStoreKey(requestedKey || name);
   if (!key || ['all', 'production'].includes(key)) {
@@ -1064,6 +1095,13 @@ router.patch('/stores/:id', requireRole('owner', 'admin'), asyncHandler(async (r
   }
   if (name !== undefined && !String(name).trim()) {
     return res.status(400).json({ success: false, message: 'A store needs a name.' });
+  }
+
+  // Only a manager who is being changed has to be on the staff list: a store that
+  // already names someone older can still be edited for its phone number.
+  if (manager !== undefined && String(manager || '').trim() !== String(store.manager || '').trim()) {
+    const managerProblem = await storeManagerProblem(manager);
+    if (managerProblem) return res.status(400).json({ success: false, message: managerProblem });
   }
 
   await store.update({
@@ -1312,6 +1350,14 @@ router.post('/staff', requireRole('owner', 'admin'), asyncHandler(async (req, re
     } : {}),
   });
 
+  // Staff accounts are access to the business, so who made one, and when, is told
+  // to the Owner and Admin (the other half of this is the status change below).
+  await notifyRoles(
+    ['owner', 'admin'],
+    `${req.staff.displayName} (${req.staff.role.replace(/_/g, ' ')}) created the ${role.replace(/_/g, ' ')} account for ${staffUser.displayName}${store && store !== 'all' ? ` at ${store}` : ''}.`,
+    { event: 'staff_account_created', staffId: staffUser.id, actor: req.staff.displayName, actorRole: req.staff.role }
+  );
+
   res.status(201).json({
     success: true,
     data: {
@@ -1462,7 +1508,23 @@ router.patch('/staff/:id', requireRole('owner', 'admin'), asyncHandler(async (re
     updates.pinChangedAt = new Date();
   }
 
+  const before = { status: staffUser.status, role: staffUser.role, store: staffUser.store };
   await staffUser.update(updates);
+  const staffActor = { actor: req.staff.displayName, actorRole: req.staff.role, staffId: staffUser.id };
+  const actorLabel = `${req.staff.displayName} (${req.staff.role.replace(/_/g, ' ')})`;
+  if (updates.status && updates.status !== before.status) {
+    const verb = updates.status === 'active' ? 'reactivated' : updates.status === 'deactivated' ? 'deactivated' : `set to ${updates.status}`;
+    await notifyRoles(['owner', 'admin'], `${actorLabel} ${verb} the account for ${staffUser.displayName}.`, { event: 'staff_account_status', status: updates.status, ...staffActor });
+  }
+  const roleChanged = updates.role && updates.role !== before.role;
+  const storeChanged = updates.store && updates.store !== before.store;
+  if (roleChanged || storeChanged) {
+    const changes = [
+      roleChanged ? `role from ${before.role.replace(/_/g, ' ')} to ${updates.role.replace(/_/g, ' ')}` : '',
+      storeChanged ? `store from ${before.store} to ${updates.store}` : '',
+    ].filter(Boolean).join(' and ');
+    await notifyRoles(['owner', 'admin'], `${actorLabel} changed ${staffUser.displayName}'s ${changes}.`, { event: 'staff_account_changed', ...staffActor });
+  }
   // Return the value committed by Postgres rather than the in-memory model.
   // The Owner screen uses this as its first confirmation of the saved state.
   await staffUser.reload();
@@ -2008,6 +2070,52 @@ router.patch('/customers/:id', asyncHandler(async (req, res) => {
   res.json({ success: true, data: { customer } });
 }));
 
+// One tap on the customer's profile gives them a new portal link. Every tracking
+// link they were sent stops working at once (a link that was passed on, or sent to
+// the wrong person, is dead), and the new one opens the same orders. Each of the
+// customer's invoices gets a fresh token, so any link in an old invoice PDF
+// or message no longer opens anything.
+router.post('/customers/:id/regenerate-link', requireRole('store_manager', 'owner', 'admin'), asyncHandler(async (req, res) => {
+  const customer = await Customer.findByPk(req.params.id);
+  if (!customer) return res.status(404).json({ success: false, message: 'Customer not found' });
+  const invoices = await SentInvoice.findAll({
+    where: { [Op.or]: [{ customerId: customer.id }, ...(customer.phone ? [{ customerPhone: customer.phone }] : [])] },
+    order: [['createdAt', 'DESC']],
+  });
+  if (req.staff.role === 'store_manager' && req.staff.store !== 'all'
+    && invoices.some((invoice) => normalizeStoreKey(invoice.store) !== normalizeStoreKey(req.staff.store))) {
+    return res.status(403).json({ success: false, message: 'This customer has orders at another store' });
+  }
+  if (!invoices.length) {
+    return res.status(409).json({ success: false, message: 'This customer has no orders yet, so there is no link to renew' });
+  }
+  const links = [];
+  for (const invoice of invoices) {
+    const token = trackingToken();
+    const url = trackingUrlForToken(token);
+    const payload = invoice.payload || {};
+    await invoice.update({
+      payload: {
+        ...payload,
+        trackingToken: token,
+        trackingUrl: url,
+        ...(payload.orderSheet ? { orderSheet: { ...payload.orderSheet, trackingToken: token, trackingUrl: url } } : {}),
+        linkRenewedAt: new Date().toISOString(),
+        linkRenewedBy: req.staff.displayName,
+      },
+    });
+    links.push({ invoiceNumber: invoice.invoiceNumber, trackingUrl: url });
+  }
+  await notifyRoles(['owner', 'admin'],
+    `${req.staff.displayName} renewed the portal link for ${customer.fullName}.`,
+    { event: 'customer_updated', customerId: customer.id });
+  res.json({
+    success: true,
+    message: 'A new link was made. The old ones no longer work.',
+    data: { portalUrl: links[0].trackingUrl, links },
+  });
+}));
+
 router.delete('/customers/:id', asyncHandler(async (req, res) => {
   // Archiving takes a customer off every list. The button is only shown to the
   // Owner, and the server holds the same line.
@@ -2055,8 +2163,60 @@ router.post('/invoices', asyncHandler(async (req, res) => {
   res.status(201).json({ success: true, data: { invoice } });
 }));
 
-router.post('/invoices/html-preview', (req, res) => {
+// Manual discounts. A discount the Store Manager types in is not final until an
+// Owner or Admin approves it. The invoice carries a `discountApproval` record
+// (Pending, Approved or Rejected) with a signature of the discount it covers, so
+// changing the discount afterwards puts the invoice back to Pending. While it is
+// not Approved the invoice cannot be emailed, and any document drawn from it is
+// watermarked. Owners and Admins raising their own discount approve it as they
+// enter it.
+const manualDiscountOf = (payload = {}) => {
+  // Only what was typed counts: the percentage for a percentage, the figure for a
+  // naira amount. The other number is derived from it and can differ by a kobo
+  // of rounding between where the invoice was raised and where it was edited.
+  const typed = (mode, percent, amount) => (mode === 'amount' || (!Number(percent || 0) && Number(amount || 0) > 0) ? ['amount', Math.round(Number(amount || 0) * 100) / 100] : ['percent', Math.round(Number(percent || 0) * 10000) / 10000]);
+  const lines = (Array.isArray(payload.items) ? payload.items : []).map((item) => typed(item.discountMode === 'amount' ? 'amount' : 'percent', item.discountPercent, item.discountAmount));
+  const invoice = typed(payload.invoiceDiscountMode === 'amount' ? 'amount' : 'percent', payload.invoiceDiscountPercent, payload.invoiceDiscountAmount);
+  const present = lines.some(([, value]) => value > 0) || invoice[1] > 0;
+  return { present, signature: JSON.stringify({ lines, invoice }) };
+};
+
+const mayApproveDiscount = (staff) => ['owner', 'admin'].includes(staff?.role);
+
+// What the invoice's discount record should read after the discount was entered or
+// changed by `staff`. `previous` is the record it had before, if any.
+const discountApprovalAfterEntry = (payload, staff, previous) => {
+  const { present, signature } = manualDiscountOf(payload);
+  if (!present) return null;
+  // Same discount as the record already covers: it keeps whatever was decided.
+  if (previous && previous.signature === signature) return previous;
+  const at = new Date().toISOString();
+  if (mayApproveDiscount(staff)) {
+    return { status: 'Approved', signature, requestedBy: staff.displayName, requestedAt: at, decidedBy: staff.displayName, decidedAt: at };
+  }
+  return { status: 'Pending', signature, requestedBy: staff?.displayName || 'Store Manager', requestedAt: at };
+};
+
+const discountBlocksInvoice = (payload = {}) => {
+  const record = payload.discountApproval;
+  return !!record && record.status !== 'Approved';
+};
+
+const DISCOUNT_BLOCKED_MESSAGE = 'This invoice has a discount that is waiting for an Owner or Admin to approve it, so it cannot be sent or downloaded yet.';
+
+router.post('/invoices/html-preview', asyncHandler(async (req, res) => {
   const payload = buildInvoiceHtmlPayload(req.body);
+  // Whether this document is for an invoice whose discount is not approved: the
+  // saved invoice's own record when it exists, otherwise what this person's entry
+  // of the discount would be.
+  const saved = req.body.invoiceNumber
+    ? await SentInvoice.findOne({ where: { invoiceNumber: String(req.body.invoiceNumber) }, attributes: ['payload'] })
+    : null;
+  const record = saved
+    ? saved.payload?.discountApproval
+    : discountApprovalAfterEntry(payload, req.staff, null);
+  const stillSameDiscount = !saved || !record || record.signature === manualDiscountOf(payload).signature;
+  payload.discountPending = !!record && (record.status !== 'Approved' || (!stillSameDiscount && !mayApproveDiscount(req.staff)));
   const zeroTotal = invoiceComesToNothing(payload);
   if (zeroTotal) payload.paymentStatus = 'fully_paid';
   const paymentStatus = normalisedPaymentStatus(payload.paymentStatus);
@@ -2070,7 +2230,7 @@ router.post('/invoices/html-preview', (req, res) => {
 
   const html = createTwifInvoiceHtml(payload);
   res.type('html').send(html);
-});
+}));
 
 const tailorHasDepartmentWork = (staff, orderSheet = {}) => {
   if (orderSheet?.archivedAt) return false;
@@ -2330,6 +2490,9 @@ router.post('/invoices/send-email', asyncHandler(async (req, res) => {
   // A figure larger than the invoice is a mistake, not a credit.
   const payableTotal = Number(payload.balanceDue || 0);
   const requestedAmount = Number(req.body.amountReceived ?? payload.amountReceived ?? 0);
+  if (Number.isFinite(requestedAmount) && requestedAmount < 0) {
+    return res.status(400).json({ success: false, message: 'The amount received cannot be negative' });
+  }
   if (Number.isFinite(requestedAmount) && requestedAmount > payableTotal) {
     return res.status(400).json({
       success: false,
@@ -2511,6 +2674,20 @@ router.post('/invoices/send-email', asyncHandler(async (req, res) => {
     emailText = plainTextInvoice(onFile);
   }
 
+  // A manual discount waits for an Owner or Admin. An invoice that has moved on
+  // keeps the record it has; a new or still-open one is checked against what was
+  // typed, and a changed discount puts it back to Pending.
+  const priorDiscount = existingState.discountApproval;
+  const discountRecord = recordHasMovedOn ? priorDiscount : discountApprovalAfterEntry(payload, req.staff, priorDiscount);
+  if (discountRecord) invoiceRecord.payload = { ...invoiceRecord.payload, discountApproval: discountRecord };
+  else delete invoiceRecord.payload.discountApproval;
+  const discountBlocked = discountBlocksInvoice(invoiceRecord.payload);
+  if (discountBlocked && existingInvoice && recordHasMovedOn) {
+    return res.status(409).json({ success: false, message: DISCOUNT_BLOCKED_MESSAGE });
+  }
+  const discountNewlyPending = discountRecord?.status === 'Pending'
+    && (!priorDiscount || priorDiscount.status !== 'Pending' || priorDiscount.signature !== discountRecord.signature);
+
   // Reserve the customer's credit and persist the invoice together. This is
   // atomic, so two invoices cannot spend the same balance and a failed invoice
   // save cannot consume credit without leaving a record behind.
@@ -2540,14 +2717,22 @@ router.post('/invoices/send-email', asyncHandler(async (req, res) => {
       { invoiceNumber: payload.invoiceNumber, event: 'invoice_created' }
     );
   }
+  if (discountNewlyPending) {
+    await notifyRoles(
+      ['owner', 'admin'],
+      `Discount approval required on ${invoiceRecord.customerName} invoice.`,
+      { invoiceNumber: payload.invoiceNumber, event: 'discount_approval_required' }
+    );
+  }
 
-  if (skipEmail || !recipientEmail) {
+  if (skipEmail || !recipientEmail || discountBlocked) {
     const savedInvoice = await SentInvoice.findOne({ where: { invoiceNumber: payload.invoiceNumber } });
     return res.status(201).json({
       success: true,
-      message: 'Invoice saved',
+      message: discountBlocked ? 'Invoice saved. It is waiting for the discount to be approved, so it has not been emailed.' : 'Invoice saved',
       data: {
         invoiceNumber: payload.invoiceNumber,
+        discountPending: discountBlocked,
         sentInvoice: formatSentInvoice(savedInvoice),
       },
     });
@@ -2823,8 +3008,14 @@ router.patch('/invoices/:invoiceNumber/payment', requireRole('accounts', 'owner'
   }
 
   const amount = Number(req.body?.amountReceived);
-  if (!Number.isFinite(amount) || amount < 0) {
+  if (!Number.isFinite(amount)) {
     return res.status(400).json({ success: false, message: 'Enter the amount received as a number' });
+  }
+  if (amount < 0) {
+    return res.status(400).json({ success: false, message: 'A payment cannot be a negative amount' });
+  }
+  if (amount === 0) {
+    return res.status(400).json({ success: false, message: 'Enter an amount greater than zero' });
   }
 
   const payload = invoice.payload || {};
@@ -2997,7 +3188,7 @@ router.get('/track/:token/profile', asyncHandler(async (req, res) => {
   // risk showing someone else's details.
   let customerRecord = null;
   if (sourceInvoice.customerId) {
-    customerRecord = await Customer.findByPk(sourceInvoice.customerId, { attributes: ['id', 'fullName', 'phone', 'email', 'storeCreditBalance', 'measurements', 'category'] });
+    customerRecord = await Customer.findByPk(sourceInvoice.customerId, { attributes: ['id', 'fullName', 'phone', 'email', 'storeCreditBalance', 'measurements', 'category', 'createdAt'] });
   } else if (identity.phone) {
     const unique = await activeCustomerForPhone(identity.phone);
     customerRecord = unique ? await Customer.findByPk(unique.id, { attributes: ['id', 'fullName', 'phone', 'email', 'storeCreditBalance', 'measurements', 'category'] }) : null;
@@ -3027,6 +3218,45 @@ router.get('/track/:token/profile', asyncHandler(async (req, res) => {
     };
   });
 
+  // Where the customer stands against the Elite criteria, all three of which must
+  // be met: spend and confirmed orders over the last 12 months, and at least a
+  // year as a customer. "Confirmed" is an order Accounts have approved.
+  const tiers = await readSetting(TIERS_KEY, DEFAULT_TIERS);
+  const eliteTier = tiers.find((tier) => /elite/i.test(`${tier.name || ''} ${tier.id || ''}`)) || DEFAULT_TIERS[3];
+  const goals = {
+    spend: Number(eliteTier.minSpend || 0),
+    orders: Number(eliteTier.minOrders || 0),
+    months: Number(eliteTier.minMonths || 0),
+  };
+  const yearAgo = new Date();
+  yearAgo.setFullYear(yearAgo.getFullYear() - 1);
+  const confirmed = invoices.filter((invoice) => (invoice.payload || {}).accountApprovalStatus === 'Approved' && new Date(invoice.createdAt) >= yearAgo);
+  const firstSeen = [customerRecord?.createdAt, ...invoices.map((invoice) => invoice.createdAt)]
+    .filter(Boolean).map((value) => new Date(value)).sort((a, b) => a - b)[0];
+  const monthsAsCustomer = firstSeen
+    ? Math.max(0, Math.floor((Date.now() - firstSeen.getTime()) / (30.4375 * 24 * 60 * 60 * 1000)))
+    : 0;
+  const progress = {
+    spend: confirmed.reduce((sum, invoice) => sum + Number(invoice.total || 0), 0),
+    orders: confirmed.length,
+    months: monthsAsCustomer,
+  };
+  const isElite = /elite/i.test(String(customerRecord?.category || ''));
+  const membership = {
+    tier: customerRecord?.category || (invoices.length ? 'Active' : 'New'),
+    isElite,
+    goals,
+    progress,
+    memberSince: firstSeen ? firstSeen.toISOString() : null,
+    qualifies: !isElite && progress.spend >= goals.spend && progress.orders >= goals.orders && progress.months >= goals.months,
+    discountPercent: isElite ? Number(eliteTier.discountPercent || 0) : 0,
+  };
+  // Only an Elite member sees what each order came to; everyone else sees their
+  // orders and where they stand, not the money on each one.
+  const visibleHistory = isElite
+    ? invoiceHistory
+    : invoiceHistory.map(({ total: _total, balanceDue: _balanceDue, ...rest }) => rest);
+
   res.json({
     success: true,
     data: {
@@ -3036,7 +3266,8 @@ router.get('/track/:token/profile', asyncHandler(async (req, res) => {
         email: sourceInvoice.customerEmail || '',
         totalOrders: invoiceHistory.length,
         totalSpend: invoiceHistory.reduce((sum, invoice) => sum + invoice.total, 0),
-        invoices: invoiceHistory,
+        membership,
+        invoices: visibleHistory,
         measurements: customerRecord?.measurements || sourceInvoice.payload?.orderSheet?.measurements || {},
         customerDetails: customerRecord?.measurements?.profile || {},
         storeCreditBalance: Number(customerRecord?.storeCreditBalance || 0),
@@ -3269,7 +3500,7 @@ const mayEditInvoice = (staff, invoice) => {
 // Production may correct assignments and choose missing fabric while work is
 // under way. Ready/collection is the completed boundary; only then is the job
 // frozen. Fabric already deducted from inventory remains protected separately.
-const PRODUCTION_ASSIGNMENT_LOCKED_STATUSES = new Set(['Ready', 'Ready for Collection']);
+const PRODUCTION_ASSIGNMENT_LOCKED_STATUSES = new Set(['Ready', 'Ready for Collection', 'Completed']);
 const productionAssignmentSnapshot = (orderSheet = {}) => ({
   tailor: orderSheet.tailor || '',
   tailors: Array.isArray(orderSheet.tailors) ? orderSheet.tailors : [],
@@ -3503,6 +3734,37 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
     ...proposedOrderSheet,
     updatedAt: new Date().toISOString(),
   };
+
+  // Who confirmed the fabric, and when. The log is the server's: whatever the
+  // screen echoes back is replaced by what was recorded, and each change of the
+  // confirmation adds a line, so the order the Production Manager and the Admin
+  // confirmed in (either way round) can be read back.
+  const priorConfirmLog = Array.isArray(previousOrderSheet.fabricConfirmLog) ? previousOrderSheet.fabricConfirmLog : [];
+  nextOrderSheet.fabricConfirmLog = priorConfirmLog;
+  if (Boolean(nextOrderSheet.fabricConfirmed) !== Boolean(previousOrderSheet.fabricConfirmed)) {
+    const entry = {
+      action: nextOrderSheet.fabricConfirmed ? 'Confirmed' : 'Confirmation removed',
+      by: req.staff.displayName,
+      role: req.staff.role,
+      at: nextOrderSheet.updatedAt,
+    };
+    nextOrderSheet.fabricConfirmLog = [...priorConfirmLog, entry];
+    if (nextOrderSheet.fabricConfirmed) {
+      nextOrderSheet.fabricConfirmedBy = entry.by;
+      nextOrderSheet.fabricConfirmedByRole = entry.role;
+      nextOrderSheet.fabricConfirmedAt = entry.at;
+    } else {
+      delete nextOrderSheet.fabricConfirmedBy;
+      delete nextOrderSheet.fabricConfirmedByRole;
+      delete nextOrderSheet.fabricConfirmedAt;
+    }
+  } else {
+    // Not changed here: keep what was recorded rather than what was sent.
+    ['fabricConfirmedBy', 'fabricConfirmedByRole', 'fabricConfirmedAt'].forEach((field) => {
+      if (previousOrderSheet[field] !== undefined) nextOrderSheet[field] = previousOrderSheet[field];
+      else delete nextOrderSheet[field];
+    });
+  }
 
   // The day an order was marked ready is what the store works the collection
   // list from. It is stamped when the sheet first becomes ready, and a later
@@ -3787,6 +4049,15 @@ router.patch('/invoices/:invoiceNumber', requireRole('owner', 'admin', 'store_ma
     editedAt: new Date().toISOString(),
   };
 
+  // Changing a discount, however small, sends it back for approval; an invoice
+  // whose discount is untouched keeps its record.
+  let discountNowPending = false;
+  if (manualDiscountOf(payload).signature !== manualDiscountOf(nextPayload).signature) {
+    const record = discountApprovalAfterEntry(nextPayload, req.staff, payload.discountApproval);
+    if (record) nextPayload.discountApproval = record; else delete nextPayload.discountApproval;
+    discountNowPending = record?.status === 'Pending';
+  }
+
   // Re-pricing an invoice can change what "paid" means for it: raising the
   // total past what has been received leaves a balance, and an invoice that now
   // comes to nothing owes nothing. The status followed the old total before,
@@ -3820,6 +4091,49 @@ router.patch('/invoices/:invoiceNumber', requireRole('owner', 'admin', 'store_ma
       : `${req.staff.displayName} edited invoice ${invoice.invoiceNumber}.`,
     { invoiceNumber: invoice.invoiceNumber, event: 'invoice_edited' });
 
+  if (discountNowPending) {
+    await notifyRoles(
+      ['owner', 'admin'],
+      `Discount approval required on ${invoice.customerName} invoice.`,
+      { invoiceNumber: invoice.invoiceNumber, event: 'discount_approval_required' }
+    );
+  }
+
+  res.json({ success: true, data: { invoice: formatSentInvoice(invoice) } });
+}));
+
+// An Owner or Admin approves or rejects a manual discount. Approving unlocks the
+// invoice for sending and downloading; rejecting keeps it locked, and the note, if
+// there is one, goes back to the Store Managers.
+router.patch('/invoices/:invoiceNumber/discount-approval', requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+  const invoice = await SentInvoice.findOne({ where: { invoiceNumber: req.params.invoiceNumber } });
+  if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found' });
+  const payload = invoice.payload || {};
+  const record = payload.discountApproval;
+  if (!record) return res.status(409).json({ success: false, message: 'This invoice has no discount to approve' });
+  if (record.status !== 'Pending') {
+    return res.status(409).json({ success: false, message: `This discount was already ${record.status.toLowerCase()}` });
+  }
+  const decision = req.body?.decision;
+  if (!['approve', 'reject'].includes(decision)) {
+    return res.status(400).json({ success: false, message: 'Choose approve or reject' });
+  }
+  const note = String(req.body?.note || '').trim().slice(0, 500);
+  const next = {
+    ...record,
+    status: decision === 'approve' ? 'Approved' : 'Rejected',
+    decidedBy: req.staff.displayName,
+    decidedAt: new Date().toISOString(),
+    ...(note ? { note } : {}),
+  };
+  await invoice.update({ payload: { ...payload, discountApproval: next } });
+  await notifyRoles(
+    ['store_manager'],
+    decision === 'approve'
+      ? `The discount on ${invoice.customerName}'s invoice ${invoice.invoiceNumber} was approved. You can now send and download it.`
+      : `The discount on ${invoice.customerName}'s invoice ${invoice.invoiceNumber} was rejected${note ? `: ${note}` : '.'}`,
+    { invoiceNumber: invoice.invoiceNumber, event: 'discount_decision', decision, ...(note ? { note } : {}) }
+  );
   res.json({ success: true, data: { invoice: formatSentInvoice(invoice) } });
 }));
 
@@ -4395,6 +4709,132 @@ router.patch('/jobs/:invoiceNumber/scores', requireRole('production_manager', 'o
   res.json({ success: true, data: { orderSheet: nextSheet } });
 }));
 
+// Collection. Production marks an order Ready; from there the Store Manager takes
+// over. "Ready for Collection" emails the customer and puts the order on the
+// collection to-do; "Collected" clears it and closes the order. Both are logged
+// against the order with who did it and when.
+const collectionStoreAllowed = (staff, invoice) => staff?.role !== 'store_manager'
+  || staff.store === 'all'
+  || normalizeStoreKey(invoice.store) === normalizeStoreKey(staff.store);
+
+const collectionEmail = ({ invoice, sheet, trackingUrl }) => {
+  const store = getTwifStoreDetails(normalizeStoreKey(invoice.store));
+  const address = (store.addressLines || []).join(', ');
+  const name = escapeHtmlText(invoice.customerName || 'there');
+  const subject = `Your order ${invoice.invoiceNumber} is ready for collection`;
+  const text = [
+    `Hello ${invoice.customerName || 'there'},`,
+    '',
+    `Your order ${invoice.invoiceNumber}${sheet.item ? ` (${sheet.item})` : ''} is ready for collection at our ${store.label || 'store'}${address ? ` — ${address}` : ''}.`,
+    store.phone ? `Questions? Call ${store.phone}.` : '',
+    trackingUrl ? `Track your order: ${trackingUrl}` : '',
+    '',
+    'Thank you for choosing The Way It Fits.',
+  ].filter((line, index, all) => line !== '' || all[index - 1] !== '').join('\n');
+  const html = `<div style="font-family:Arial,sans-serif;color:#1a1611;max-width:560px;margin:auto;padding:24px">
+    <h2 style="margin:0 0 12px">Your order is ready</h2>
+    <p>Hello ${name},</p>
+    <p>Your order <strong>${escapeHtmlText(invoice.invoiceNumber)}</strong>${sheet.item ? ` (${escapeHtmlText(sheet.item)})` : ''} is ready for collection at our <strong>${escapeHtmlText(store.label || 'store')}</strong>${address ? `, ${escapeHtmlText(address)}` : ''}.</p>
+    ${store.phone ? `<p>Questions? Call ${escapeHtmlText(store.phone)}.</p>` : ''}
+    ${trackingUrl ? `<p><a href="${escapeHtmlText(trackingUrl)}">Track your order</a></p>` : ''}
+    <p>Thank you for choosing The Way It Fits.</p></div>`;
+  return { subject, text, html };
+};
+
+router.post('/jobs/:invoiceNumber/ready-for-collection', requireRole('store_manager', 'owner', 'admin'), asyncHandler(async (req, res) => {
+  const invoice = await SentInvoice.findOne({ where: { invoiceNumber: req.params.invoiceNumber } });
+  if (!invoice) return res.status(404).json({ success: false, message: 'Order not found' });
+  if (!collectionStoreAllowed(req.staff, invoice)) {
+    return res.status(403).json({ success: false, message: 'This order belongs to another store' });
+  }
+  const sheet = orderSheetOf(invoice);
+  if (!['Ready', 'Ready for Collection'].includes(sheet.status)) {
+    return res.status(409).json({ success: false, message: 'Production has not marked this order Ready yet' });
+  }
+  const resend = req.body?.resend === true;
+  if (sheet.collectionNotifiedAt && !resend) {
+    return res.status(409).json({
+      success: false,
+      message: `The customer was already told on ${new Date(sheet.collectionNotifiedAt).toLocaleDateString('en-GB')}. Resend to email them again.`,
+      data: { alreadyNotified: true, orderSheet: sheet },
+    });
+  }
+
+  const payload = invoice.payload || {};
+  const to = String(invoice.customerEmail || payload.customer?.email || '').trim();
+  let emailed = false;
+  let emailError = null;
+  if (to) {
+    const trackingUrl = payload.trackingUrl || (payload.trackingToken ? trackingUrlForToken(payload.trackingToken) : '');
+    const message = collectionEmail({ invoice, sheet, trackingUrl });
+    const result = await sendEmail({ to, ...message });
+    emailed = !!result.success;
+    emailError = result.success ? null : (result.error || 'The email could not be sent');
+  } else {
+    emailError = 'There is no email address on this order';
+  }
+  const at = new Date().toISOString();
+  // The order goes on the to-do whether or not the email went, so a failed send is
+  // never lost: the log says it failed and the screen tells the Store Manager to
+  // phone the customer, or to resend.
+  const entry = { at, by: req.staff.displayName, role: req.staff.role, emailed, to: to || null, resend, ...(emailError ? { emailError } : {}) };
+  const nextSheet = {
+    ...sheet,
+    collectionNotifiedAt: sheet.collectionNotifiedAt || at,
+    collectionNotifiedBy: sheet.collectionNotifiedBy || req.staff.displayName,
+    collectionLog: [...(Array.isArray(sheet.collectionLog) ? sheet.collectionLog : []), { ...entry, action: resend ? 'Resent' : 'Ready for Collection' }],
+    updatedAt: at,
+  };
+  await saveOrderSheet(invoice, nextSheet);
+  await notifyRoles(
+    ['owner', 'admin'],
+    `${req.staff.displayName} told ${invoice.customerName} that ${invoice.invoiceNumber} is ready for collection${emailed ? '' : ' (no email on file, so tell them by phone)'}.`,
+    { invoiceNumber: invoice.invoiceNumber, event: 'ready_for_collection' }
+  );
+  res.json({
+    success: true,
+    message: emailed
+      ? `${invoice.customerName} has been emailed`
+      : to
+        ? `Added to the collection to-do, but the email could not be sent (${emailError}). Phone the customer, or resend.`
+        : 'Added to the collection to-do. There is no email address, so tell the customer by phone.',
+    data: { orderSheet: nextSheet, emailed, emailError },
+  });
+}));
+
+router.post('/jobs/:invoiceNumber/collected', requireRole('store_manager', 'owner', 'admin'), asyncHandler(async (req, res) => {
+  const invoice = await SentInvoice.findOne({ where: { invoiceNumber: req.params.invoiceNumber } });
+  if (!invoice) return res.status(404).json({ success: false, message: 'Order not found' });
+  if (!collectionStoreAllowed(req.staff, invoice)) {
+    return res.status(403).json({ success: false, message: 'This order belongs to another store' });
+  }
+  const sheet = orderSheetOf(invoice);
+  if (sheet.status === 'Completed') {
+    return res.status(409).json({ success: false, message: 'This order has already been collected' });
+  }
+  if (!['Ready', 'Ready for Collection'].includes(sheet.status)) {
+    return res.status(409).json({ success: false, message: 'Only an order Production has marked Ready can be collected' });
+  }
+  const at = new Date().toISOString();
+  const nextSheet = {
+    ...sheet,
+    status: 'Completed',
+    collectedAt: at,
+    collectedBy: req.staff.displayName,
+    collectionLog: [...(Array.isArray(sheet.collectionLog) ? sheet.collectionLog : []), { action: 'Collected', at, by: req.staff.displayName, role: req.staff.role }],
+    updatedAt: at,
+  };
+  await saveOrderSheet(invoice, nextSheet);
+  // The customer's own page reads this column, so it shows the order as collected.
+  await invoice.update({ orderStatus: customerTrackingStatus('Completed') });
+  await notifyRoles(
+    ['owner', 'admin'],
+    `${invoice.invoiceNumber} for ${invoice.customerName} was collected.`,
+    { invoiceNumber: invoice.invoiceNumber, event: 'order_collected' }
+  );
+  res.json({ success: true, message: `${invoice.invoiceNumber} marked collected`, data: { orderSheet: nextSheet } });
+}));
+
 // A job sheet's comment thread. Everyone who touches the job reads and writes
 // the same thread, so a question about a garment stays with the garment rather
 // than in someone's phone.
@@ -4409,8 +4849,10 @@ router.get('/jobs/:invoiceNumber/comments', asyncHandler(async (req, res) => {
 router.post('/jobs/:invoiceNumber/comments', asyncHandler(async (req, res) => {
   const { invoiceNumber } = req.params;
   const body = String(req.body?.body || '').trim();
-  const authorName = String(req.body?.authorName || '').trim();
-  const authorRole = String(req.body?.authorRole || '').trim();
+  // Who wrote it is who is signed in, not what the request claims: an Owner's note
+  // must read as the Owner's whichever screen it was written on.
+  const authorName = String(req.staff?.displayName || req.body?.authorName || '').trim();
+  const authorRole = String(req.staff?.role || req.body?.authorRole || '').trim();
 
   if (!body) return res.status(400).json({ success: false, message: 'A comment cannot be empty' });
   if (body.length > 2000) return res.status(400).json({ success: false, message: 'That comment is too long' });
@@ -5507,7 +5949,7 @@ router.get('/membership-tiers', asyncHandler(async (req, res) => {
   res.json({ success: true, data: { tiers: withCounts, unassignedCount: unassigned.length } });
 }));
 
-router.post('/membership-tiers', asyncHandler(async (req, res) => {
+router.post('/membership-tiers', requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
   const { name, discountPercent = 0, colour = '#8a7a6a', description = '', minSpend = 0, minOrders = 0, minMonths = 0 } = req.body || {};
   if (!String(name || '').trim()) return res.status(400).json({ success: false, message: 'A membership name is required.' });
 
@@ -5539,7 +5981,7 @@ router.post('/membership-tiers', asyncHandler(async (req, res) => {
   res.status(201).json({ success: true, data: { tier } });
 }));
 
-router.patch('/membership-tiers/:id', asyncHandler(async (req, res) => {
+router.patch('/membership-tiers/:id', requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
   const tiers = await readSetting(TIERS_KEY, DEFAULT_TIERS);
   const index = tiers.findIndex((tier) => tier.id === req.params.id);
   if (index === -1) return res.status(404).json({ success: false, message: 'Membership not found.' });
@@ -5572,7 +6014,7 @@ router.patch('/membership-tiers/:id', asyncHandler(async (req, res) => {
   res.json({ success: true, data: { tier: updated } });
 }));
 
-router.delete('/membership-tiers/:id', asyncHandler(async (req, res) => {
+router.delete('/membership-tiers/:id', requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
   const tiers = await readSetting(TIERS_KEY, DEFAULT_TIERS);
   const tier = tiers.find((item) => item.id === req.params.id);
   if (!tier) return res.status(404).json({ success: false, message: 'Membership not found.' });
