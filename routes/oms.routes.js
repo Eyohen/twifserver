@@ -2289,6 +2289,11 @@ const invoiceForStaff = (invoice, staff) => {
   };
 };
 
+// Invoices a list returns. It was 100, and an account holding exactly that many
+// silently lost every older invoice — unpaid ones included — from its lists and
+// counts, while a store with fewer still saw them all.
+const INVOICE_LIST_LIMIT = 1000;
+
 router.get('/invoices/sent', asyncHandler(async (req, res) => {
   // A store manager assigned to a specific store sees only that store's
   // invoices; 'all' (and every other role) is unrestricted. Customers are
@@ -2344,7 +2349,7 @@ router.get('/invoices/sent', asyncHandler(async (req, res) => {
     // row was last saved, so the most recently saved few hundred hold the top
     // 100 unless the 100th of them is no later than where that few hundred stops.
     // Only then is every invoice's record read, as it always was.
-    const CANDIDATES = 300;
+    const CANDIDATES = INVOICE_LIST_LIMIT + 200;
     const recent = await SentInvoice.findAll({
       where,
       attributes: stampAttributes,
@@ -2355,10 +2360,10 @@ router.get('/invoices/sent', asyncHandler(async (req, res) => {
     let ranked = rankTop(recent);
     const everyInvoiceSeen = recent.length < CANDIDATES;
     const cutoff = recent.length ? new Date(recent[recent.length - 1].updatedAt).getTime() : 0;
-    if (!everyInvoiceSeen && !(ranked[99] && ranked[99].at > cutoff)) {
+    if (!everyInvoiceSeen && !(ranked[INVOICE_LIST_LIMIT - 1] && ranked[INVOICE_LIST_LIMIT - 1].at > cutoff)) {
       ranked = rankTop(await SentInvoice.findAll({ where, attributes: stampAttributes, raw: true }));
     }
-    const rankedIds = ranked.slice(0, 100).map((row) => row.id);
+    const rankedIds = ranked.slice(0, INVOICE_LIST_LIMIT).map((row) => row.id);
     const full = await SentInvoice.findAll({ where: { id: rankedIds } });
     const position = new Map(rankedIds.map((id, index) => [id, index]));
     rows = full.sort((a, b) => position.get(a.id) - position.get(b.id));
@@ -2368,7 +2373,7 @@ router.get('/invoices/sent', asyncHandler(async (req, res) => {
       // Most recently updated first, so the 100 returned are the 100 most recently
       // touched — an old invoice that just had a payment must not fall off the list.
       order: [['updatedAt', 'DESC'], ['createdAt', 'DESC']],
-      limit: 100,
+      limit: INVOICE_LIST_LIMIT,
     });
   }
   // Orders left reading "Assigned" after their tailor was taken off (before
