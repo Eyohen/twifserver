@@ -5480,12 +5480,17 @@ router.patch('/inventory-edit-requests/:id/review', requireRole('owner', 'admin'
 // taken from) and its records are removed, all inside the caller's transaction
 // so a failure later in the same request undoes it. Records are read from the
 // allocation table, or from the sheet when an older allocation has none.
-const returnAllocatedFabric = async ({ invoice, orderSheet, targetItem, itemIndex, transaction }) => {
-  const rows = await InventoryAllocation.findAll({
+const returnAllocatedFabric = async ({ invoice, orderSheet, targetItem, itemIndex, transaction, only }) => {
+  const allRows = await InventoryAllocation.findAll({
     where: { invoiceNumber: invoice.invoiceNumber, itemIndex: targetItem ? itemIndex : null },
     transaction,
   });
-  const recorded = (targetItem ? targetItem.fabricAllocations : orderSheet.fabricAllocations) || [];
+  // `only` names a single fabric to take back, leaving the rest where they are.
+  // A key that is not a stock fabric (client or private supplied) matches none,
+  // so no stock moves for it.
+  const rows = only === undefined ? allRows : allRows.filter((row) => String(row.fabricId) === String(only));
+  const recorded = ((targetItem ? targetItem.fabricAllocations : orderSheet.fabricAllocations) || [])
+    .filter((line) => only === undefined || String(line.fabricId) === String(only));
   const returns = (rows.length
     ? rows.map((row) => ({ fabricId: row.fabricId, amount: Number(row.quantity), store: row.store }))
     : recorded.map((line) => ({ fabricId: line.fabricId, amount: Number(line.quantity), store: line.store })))
@@ -5776,7 +5781,35 @@ router.post('/fabrics/allocate/release', requireRole('owner', 'admin'), asyncHan
       error.status = 409;
       throw error;
     }
-    const restored = await returnAllocatedFabric({ invoice, orderSheet, targetItem, itemIndex, transaction });
+    // One fabric of several can be taken off (`fabricKey`: a stock fabric's id, or
+    // client-supplied / private-supplied). Taking off the last one, or no key at
+    // all, clears the garment as it always did.
+    const fabricKey = typeof req.body.fabricKey === 'string' ? req.body.fabricKey : '';
+    const keyOf = (entry) => (entry.privateSupplied ? 'private-supplied' : entry.clientSupplied ? 'client-supplied' : entry.fabricId);
+    const holder = targetItem || orderSheet;
+    const heldFabrics = Array.isArray(holder.fabrics) ? holder.fabrics : [];
+    const remainingFabrics = fabricKey ? heldFabrics.filter((entry) => keyOf(entry) !== fabricKey) : [];
+    if (fabricKey && remainingFabrics.length === heldFabrics.length) {
+      const error = new Error('That fabric is not on this garment');
+      error.status = 409;
+      throw error;
+    }
+    const partial = Boolean(fabricKey) && remainingFabrics.length > 0;
+    const restored = await returnAllocatedFabric({ invoice, orderSheet, targetItem, itemIndex, transaction, only: partial ? fabricKey : undefined });
+
+    // What is left once one fabric has come off and others stay.
+    const reduced = (entry) => {
+      const first = remainingFabrics[0];
+      return {
+        ...entry,
+        fabrics: remainingFabrics,
+        fabricAllocations: (entry.fabricAllocations || []).filter((line) => String(line.fabricId) !== String(fabricKey)),
+        fabric: first.privateSupplied ? 'Private supplied' : first.clientSupplied ? 'Client supplied' : first.name || '',
+        fabricId: first.fabricId || '',
+        fabricUnit: first.unit || '',
+        fabricUsage: first.quantity || '',
+      };
+    };
 
     // Everything that says fabric was chosen or released is cleared.
     const cleared = (entry) => {
@@ -5785,7 +5818,7 @@ router.post('/fabrics/allocate/release', requireRole('owner', 'admin'), asyncHan
     };
     let nextOrderSheet;
     if (targetItem) {
-      const nextItems = items.map((entry, index) => (index === itemIndex ? cleared(entry) : entry));
+      const nextItems = items.map((entry, index) => (index === itemIndex ? (partial ? reduced(entry) : cleared(entry)) : entry));
       const withFabric = nextItems.find((entry) => entry.fabric);
       nextOrderSheet = {
         ...orderSheet,
@@ -5801,7 +5834,7 @@ router.post('/fabrics/allocate/release', requireRole('owner', 'admin'), asyncHan
         updatedAt: new Date().toISOString(),
       };
     } else {
-      nextOrderSheet = { ...cleared(orderSheet), updatedAt: new Date().toISOString() };
+      nextOrderSheet = { ...(partial ? reduced(orderSheet) : cleared(orderSheet)), updatedAt: new Date().toISOString() };
     }
     await invoice.update({ payload: { ...payload, orderSheet: nextOrderSheet } }, { transaction });
     outcome = { orderSheet: nextOrderSheet, restored, itemName: targetItem?.item || '' };
