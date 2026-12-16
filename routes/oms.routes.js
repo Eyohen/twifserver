@@ -31,6 +31,7 @@ const CHANNEL_BY_EVENT = {
   order_ready: 'Production',
   discount_approval_required: 'Invoices',
   discount_decision: 'Invoices',
+  production_stopped: 'Production',
   ready_for_collection: 'Orders',
   order_collected: 'Orders',
   production_ready: 'Production',
@@ -76,6 +77,7 @@ const TITLE_BY_EVENT = {
   job_comment: 'New comment on a job',
   discount_approval_required: 'Discount approval required',
   discount_decision: 'Discount decision',
+  production_stopped: 'Production stopped',
   ready_for_collection: 'Customer told their order is ready',
   order_collected: 'Order collected',
   payment_recorded: 'Payment recorded',
@@ -2079,7 +2081,9 @@ router.post('/customers/:id/regenerate-link', requireRole('store_manager', 'owne
   const customer = await Customer.findByPk(req.params.id);
   if (!customer) return res.status(404).json({ success: false, message: 'Customer not found' });
   const invoices = await SentInvoice.findAll({
-    where: { [Op.or]: [{ customerId: customer.id }, ...(customer.phone ? [{ customerPhone: customer.phone }] : [])] },
+    // The customer's own invoices, plus older ones recorded against nobody under this
+    // phone number. An invoice that belongs to a different customer is never touched.
+    where: { [Op.or]: [{ customerId: customer.id }, ...(customer.phone ? [{ customerId: null, customerPhone: customer.phone }] : [])] },
     order: [['createdAt', 'DESC']],
   });
   if (req.staff.role === 'store_manager' && req.staff.store !== 'all'
@@ -2112,7 +2116,7 @@ router.post('/customers/:id/regenerate-link', requireRole('store_manager', 'owne
   res.json({
     success: true,
     message: 'A new link was made. The old ones no longer work.',
-    data: { portalUrl: links[0].trackingUrl, links },
+    data: { portalUrl: (links.find((link) => invoices.find((invoice) => invoice.invoiceNumber === link.invoiceNumber)?.customerId === customer.id) || links[0]).trackingUrl, links },
   });
 }));
 
@@ -2212,11 +2216,10 @@ router.post('/invoices/html-preview', asyncHandler(async (req, res) => {
   const saved = req.body.invoiceNumber
     ? await SentInvoice.findOne({ where: { invoiceNumber: String(req.body.invoiceNumber) }, attributes: ['payload'] })
     : null;
-  const record = saved
-    ? saved.payload?.discountApproval
-    : discountApprovalAfterEntry(payload, req.staff, null);
-  const stillSameDiscount = !saved || !record || record.signature === manualDiscountOf(payload).signature;
-  payload.discountPending = !!record && (record.status !== 'Approved' || (!stillSameDiscount && !mayApproveDiscount(req.staff)));
+  // Always worked out from what is being drawn: a saved invoice keeps its record while the
+  // discount is unchanged, and a changed or new one is judged as it would be if entered now.
+  const record = discountApprovalAfterEntry(payload, req.staff, saved?.payload?.discountApproval);
+  payload.discountPending = !!record && record.status !== 'Approved';
   const zeroTotal = invoiceComesToNothing(payload);
   if (zeroTotal) payload.paymentStatus = 'fully_paid';
   const paymentStatus = normalisedPaymentStatus(payload.paymentStatus);
@@ -2512,10 +2515,36 @@ router.post('/invoices/send-email', asyncHandler(async (req, res) => {
   // Verified against the table rather than trusted as-is: a stale or
   // tampered id must not silently attach this invoice to the wrong customer.
   const customerRecord = payload.customer?.id
-    ? await Customer.findByPk(payload.customer.id, { attributes: ['id', 'storeCreditBalance'] })
+    ? await Customer.findByPk(payload.customer.id, { attributes: ['id', 'storeCreditBalance', 'category'] })
     : null;
   const customerId = customerRecord?.id || null;
   const requestedStoreCredit = Number(payload.storeCreditApplied || 0);
+
+  // The total is worked out here from the lines, not taken from the form. A total
+  // lower than the lines allow (after the typed discounts, the Elite discount a verified
+  // Elite customer is owed, and store credit) would be a discount nobody approved.
+  {
+    const lines = payload.items.map((item) => {
+      const gross = Number(item.rate ?? item.unitPrice ?? 0) * Number(item.quantity ?? item.qty ?? 1);
+      const flat = Number(item.discountAmount ?? 0);
+      const percent = Number(item.discountPercent ?? 0);
+      const off = item.discountMode === 'amount' ? flat : (percent ? (gross * percent) / 100 : flat);
+      return { gross, off: Math.min(Math.max(off, 0), gross) };
+    });
+    const afterLines = lines.reduce((sum, line) => sum + line.gross - line.off, 0);
+    const invoiceOff = Math.min(Math.max(Number(payload.invoiceDiscountAmount || 0), 0), afterLines);
+    const tiers = await readSetting(TIERS_KEY, DEFAULT_TIERS);
+    const eliteTier = tiers.find((tier) => /elite/i.test(`${tier.name || ''} ${tier.id || ''}`));
+    const eliteOwed = /elite/i.test(String(customerRecord?.category || '')) && eliteTier
+      ? ((afterLines - invoiceOff) * Number(eliteTier.discountPercent || 0)) / 100 : 0;
+    const floor = afterLines - invoiceOff - eliteOwed - Math.max(0, requestedStoreCredit);
+    if (Number(payload.balanceDue || 0) < floor - 2 && !zeroTotal) {
+      return res.status(400).json({
+        success: false,
+        message: 'The invoice total is lower than its items and approved discounts come to. Check the discounts and try again.',
+      });
+    }
+  }
   if (!Number.isFinite(requestedStoreCredit) || requestedStoreCredit < 0) {
     return res.status(400).json({ success: false, message: 'Store credit must be a valid positive amount.' });
   }
@@ -3278,6 +3307,7 @@ router.get('/track/:token/profile', asyncHandler(async (req, res) => {
 
 router.post('/tracking/order-sheet', asyncHandler(async (req, res) => {
   const { trackingToken: token, invoiceNumber: sentInvoiceNumber, orderSheet = {} } = req.body;
+  SERVER_OWNED_SHEET_FIELDS.forEach((field) => { delete orderSheet[field]; });
   const invoice = token
     ? await findSentInvoiceByTrackingToken(token)
     : await SentInvoice.findOne({ where: { invoiceNumber: sentInvoiceNumber } });
@@ -3528,6 +3558,15 @@ const productionAssignmentChanged = (before, after) => (
 // Production Manager confirms it, and no tailor's action can do that.
 const TAILOR_MAY_MARK_READY = true;
 
+// Written only by the server's own routes (collection, stopping production, fabric
+// confirmation). A save of the order sheet, which echoes the whole sheet back, can
+// neither set nor change them.
+const SERVER_OWNED_SHEET_FIELDS = [
+  'collectionNotifiedAt', 'collectionNotifiedBy', 'collectionLog', 'collectedAt', 'collectedBy',
+  'stoppedAt', 'stoppedBy', 'stoppedByRole', 'stoppedFromStatus', 'stopReason', 'productionLog',
+  'fabricConfirmLog', 'fabricConfirmedBy', 'fabricConfirmedByRole', 'fabricConfirmedAt',
+];
+
 router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
   const invoice = await findSentInvoiceByTrackingToken(req.params.token);
 
@@ -3730,10 +3769,26 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
     });
   }
 
+  // Collected and Stopped are reached only through their own routes, and neither can
+  // be left by a save of the sheet.
+  if (proposedOrderSheet.status !== previousOrderSheet.status
+    && (proposedOrderSheet.status === 'Completed' || ['Completed', 'Stopped'].includes(previousOrderSheet.status))) {
+    return res.status(409).json({
+      success: false,
+      message: previousOrderSheet.status === 'Stopped'
+        ? 'Production on this order was stopped by an Owner or Admin'
+        : 'This order has been collected, so its status cannot be changed',
+    });
+  }
+
   const nextOrderSheet = {
     ...proposedOrderSheet,
     updatedAt: new Date().toISOString(),
   };
+  SERVER_OWNED_SHEET_FIELDS.filter((field) => field !== 'fabricConfirmLog' && !field.startsWith('fabricConfirmed')).forEach((field) => {
+    if (previousOrderSheet[field] !== undefined) nextOrderSheet[field] = previousOrderSheet[field];
+    else delete nextOrderSheet[field];
+  });
 
   // Who confirmed the fabric, and when. The log is the server's: whatever the
   // screen echoes back is replaced by what was recorded, and each change of the
@@ -4118,6 +4173,11 @@ router.patch('/invoices/:invoiceNumber/discount-approval', requireRole('owner', 
   if (!['approve', 'reject'].includes(decision)) {
     return res.status(400).json({ success: false, message: 'Choose approve or reject' });
   }
+  // The decision is on the discount that was on screen. If it was changed since, the
+  // person deciding has not seen what they would be deciding on.
+  if (!req.body?.signature || req.body.signature !== record.signature || record.signature !== manualDiscountOf(payload).signature) {
+    return res.status(409).json({ success: false, message: 'This discount changed after you opened it. Reload the invoice and review it again.' });
+  }
   const note = String(req.body?.note || '').trim().slice(0, 500);
   const next = {
     ...record,
@@ -4206,7 +4266,7 @@ router.patch('/invoices/:invoiceNumber/order-sheet/archive', requireRole('owner'
 // new sheet. It is refused once Production have started on it or any fabric
 // has been released against it, since stock taken out is not put back by a
 // delete. An order-sheet-only record (no invoice behind it) goes entirely.
-router.delete('/invoices/:invoiceNumber/order-sheet', requireRole('owner'), asyncHandler(async (req, res) => {
+router.delete('/invoices/:invoiceNumber/order-sheet', requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
   // The checks and the removal happen on one locked row, so fabric released or
   // work started a moment earlier cannot slip past them.
   let outcome;
@@ -4216,7 +4276,7 @@ router.delete('/invoices/:invoiceNumber/order-sheet', requireRole('owner'), asyn
     const payload = invoice.payload || {};
     const sheet = payload.orderSheet;
     if (!sheet?.status) { const error = new Error('This invoice has no order sheet'); error.status = 404; throw error; }
-    if (!['Order Sheet Confirmed', 'Assigned'].includes(sheet.status)) {
+    if (!['Order Sheet Confirmed', 'Assigned', 'Stopped'].includes(sheet.status)) {
       const error = new Error(`This order sheet is already ${String(sheet.status).toLowerCase()} in production. Stop it there before deleting it.`);
       error.status = 409;
       throw error;
@@ -4833,6 +4893,46 @@ router.post('/jobs/:invoiceNumber/collected', requireRole('store_manager', 'owne
     { invoiceNumber: invoice.invoiceNumber, event: 'order_collected' }
   );
   res.json({ success: true, message: `${invoice.invoiceNumber} marked collected`, data: { orderSheet: nextSheet } });
+}));
+
+// Owner and Admin can stop an order that is already in production. The order stops
+// progressing, no longer counts as active work, and its order sheet can then be
+// deleted (once any fabric released to it has been returned). Who stopped it, when
+// and from what stage is kept on the sheet.
+router.post('/jobs/:invoiceNumber/stop-production', requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+  const invoice = await SentInvoice.findOne({ where: { invoiceNumber: req.params.invoiceNumber } });
+  if (!invoice) return res.status(404).json({ success: false, message: 'Order not found' });
+  const sheet = orderSheetOf(invoice);
+  if (sheet.status === 'Stopped') return res.status(409).json({ success: false, message: 'Production on this order is already stopped' });
+  if (!['Assigned', 'In Progress'].includes(sheet.status)) {
+    return res.status(409).json({
+      success: false,
+      message: sheet.status === 'Order Sheet Confirmed'
+        ? 'This order has not entered production, so there is nothing to stop. It can be deleted as it is.'
+        : 'Only an order that is in production can be stopped',
+    });
+  }
+  const at = new Date().toISOString();
+  const reason = String(req.body?.reason || '').trim().slice(0, 500);
+  const entry = { action: 'Production stopped', by: req.staff.displayName, role: req.staff.role, at, from: sheet.status, ...(reason ? { reason } : {}) };
+  const nextSheet = {
+    ...sheet,
+    status: 'Stopped',
+    stoppedAt: at,
+    stoppedBy: req.staff.displayName,
+    stoppedByRole: req.staff.role,
+    stoppedFromStatus: sheet.status,
+    ...(reason ? { stopReason: reason } : {}),
+    productionLog: [...(Array.isArray(sheet.productionLog) ? sheet.productionLog : []), entry],
+    updatedAt: at,
+  };
+  await saveOrderSheet(invoice, nextSheet);
+  await notifyRoles(
+    ['owner', 'admin', 'production_manager', 'store_manager'],
+    `${req.staff.displayName} stopped production on ${invoice.invoiceNumber} for ${invoice.customerName}${reason ? `: ${reason}` : '.'}`,
+    { invoiceNumber: invoice.invoiceNumber, event: 'production_stopped' }
+  );
+  res.json({ success: true, message: `Production on ${invoice.invoiceNumber} was stopped`, data: { orderSheet: nextSheet } });
 }));
 
 // A job sheet's comment thread. Everyone who touches the job reads and writes
