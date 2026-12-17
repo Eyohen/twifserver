@@ -6320,10 +6320,10 @@ router.get('/tailor-targets/me/jobs', requireRole('tailor', 'owner', 'admin', 'p
   const jobs = rows.map((row) => {
     const sheet = row.sheet || {};
     const items = Array.isArray(row.items) ? row.items : [];
-    // A garment is theirs when they are named on it; a sheet that names no one
-    // per garment (an older one) shows all of them.
-    const named = items.filter((item) => Array.isArray(item.tailors) && item.tailors.includes(name));
-    const shown = named.length ? named : items;
+    // A garment is theirs when they are named on it; a sheet that names them
+    // only as a whole (an older one) shows the garments that name no one.
+    const named = items.filter((item) => tailorTargets.piecesOfItem(item, name) > 0);
+    const shown = named.length ? named : items.filter((item) => !item.tailors?.length && !item.tailorAssignments?.length);
     const fabricNames = (list) => (Array.isArray(list) ? list : []).map((entry) => (entry?.clientSupplied ? (entry.privateSupplied ? 'Private supplied' : 'Client supplied') : entry?.name)).filter(Boolean);
     const shape = (item) => {
       const departments = Array.isArray(item.departments) ? item.departments : [];
@@ -6347,7 +6347,9 @@ router.get('/tailor-targets/me/jobs', requireRole('tailor', 'owner', 'admin', 'p
           ? item.tailorAssignments.filter((line) => line.tailor === name).map((line) => line.dueDate).filter(Boolean).sort()[0] || ''
           : '')
           || worked.map((department) => item.tailorDueDates?.[department] || item.tailorDueDate || '').filter(Boolean).sort()[0] || item.tailorDueDate || '',
-        myPieces: (Array.isArray(item.tailorAssignments) ? item.tailorAssignments.filter((line) => line.tailor === name).reduce((sum, line) => sum + (Number(line.pieces) || 0), 0) : 0) || undefined,
+        // Their own share of those pieces. A garment that names no one is an
+        // older sheet's, made whole by whoever the sheet names.
+        myPieces: tailorTargets.piecesOfItem(item, name) || Number(item.pieces) || 1,
         tailorReadyAt: item.tailorReadyAt?.[name] || undefined,
       };
     };
@@ -6357,6 +6359,8 @@ router.get('/tailor-targets/me/jobs', requireRole('tailor', 'owner', 'admin', 'p
       customer: row.customerName,
       store: row.store,
       status: sheet.status,
+      // What this order added to the week's figure.
+      pieces: row.pieces,
       completedAt: sheet.readyAt,
       startedOn: sheet.createdAt || null,
       dueDate: lines.map((line) => line.tailorDueDate).filter(Boolean).sort()[0] || sheet.tailorDueDate || '',
