@@ -3767,7 +3767,7 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
       ? req.body
       : Object.fromEntries(Object.entries(req.body || {}).filter(([key]) => !INVOICE_OWNED_FIELDS.includes(key))));
 
-  if (req.staff?.role === 'store_manager' && wasStopped(previousOrderSheet)) {
+  if (req.staff?.role === 'store_manager' && everStopped(previousOrderSheet)) {
     return res.status(409).json({ success: false, message: 'Production on this order was stopped, so only its correctable details can be changed. Use Edit on the order sheet.' });
   }
 
@@ -4988,6 +4988,10 @@ const PREVIOUS_JOB_SHEET_FIELDS = [
 // fields below, before it is resubmitted and after.
 const wasStopped = (sheet) => sheet.status === 'Stopped'
   || (sheet.status === 'Order Sheet Confirmed' && (sheet.productionLog || []).some((entry) => entry.action === 'Resubmitted to Production'));
+// The general save is closed to the store for good once production has been
+// stopped, whatever stage the order has reached since. The log is server-owned.
+const everStopped = (sheet) => sheet.status === 'Stopped'
+  || (sheet.productionLog || []).some((entry) => ['Production stopped', 'Resubmitted to Production'].includes(entry.action));
 const without = (source, fields) => Object.fromEntries(Object.entries(source).filter(([key]) => !fields.includes(key)));
 
 router.post('/jobs/:invoiceNumber/resubmit', requireRole('store_manager', 'owner', 'admin'), asyncHandler(async (req, res) => {
