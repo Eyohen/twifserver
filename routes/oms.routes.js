@@ -3767,6 +3767,10 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
       ? req.body
       : Object.fromEntries(Object.entries(req.body || {}).filter(([key]) => !INVOICE_OWNED_FIELDS.includes(key))));
 
+  if (req.staff?.role === 'store_manager' && wasStopped(previousOrderSheet)) {
+    return res.status(409).json({ success: false, message: 'Production on this order was stopped, so only its correctable details can be changed. Use Edit on the order sheet.' });
+  }
+
   // previousOrderSheet keeps any archive state, since it is no longer overwritable here.
   const proposedOrderSheet = { ...previousOrderSheet, ...withoutArchiveFields(incomingChanges) };
   // Which departments are ready, and when, is recorded by the server when a
@@ -4963,6 +4967,114 @@ router.post('/jobs/:invoiceNumber/stop-production', requireRole('owner', 'admin'
     { invoiceNumber: invoice.invoiceNumber, event: 'production_stopped' }
   );
   res.json({ success: true, message: `Production on ${invoice.invoiceNumber} was stopped`, data: { orderSheet: nextSheet } });
+}));
+
+// A stopped order is corrected on its own sheet and sent back to Production as a
+// new job. Only measurements, the fit note, departments, design notes and style
+// images and videos are taken from the request: the garment, its quantity and its
+// fabric stay as they are (Owner and Admin change fabric on the Production page).
+// Everything the previous job had gathered is cleared; who stopped it and why
+// stays in the production log.
+const PREVIOUS_JOB_ITEM_FIELDS = [
+  'tailor', 'tailors', 'tailorAssignments', 'tailorDueDate', 'tailorDueDates', 'scores',
+  'departmentReady', 'departmentReadyAt', 'departmentReadyBy', 'tailorReadyAt', 'tailorReadyBy',
+];
+const PREVIOUS_JOB_SHEET_FIELDS = [
+  ...PREVIOUS_JOB_ITEM_FIELDS, 'readyAt', 'readyBy', 'leadTimeStatus', 'productionNote', 'productionOverride',
+  'stoppedAt', 'stoppedBy', 'stoppedByRole', 'stoppedFromStatus', 'stopReason',
+  'fabricConfirmedBy', 'fabricConfirmedByRole', 'fabricConfirmedAt',
+];
+// Once a sheet has been stopped, the store's corrections stay limited to the
+// fields below, before it is resubmitted and after.
+const wasStopped = (sheet) => sheet.status === 'Stopped'
+  || (sheet.status === 'Order Sheet Confirmed' && (sheet.productionLog || []).some((entry) => entry.action === 'Resubmitted to Production'));
+const without = (source, fields) => Object.fromEntries(Object.entries(source).filter(([key]) => !fields.includes(key)));
+
+router.post('/jobs/:invoiceNumber/resubmit', requireRole('store_manager', 'owner', 'admin'), asyncHandler(async (req, res) => {
+  const refuse = (status, message) => Object.assign(new Error(message), { status });
+  let outcome;
+  await db.sequelize.transaction(async (transaction) => {
+    const invoice = await SentInvoice.findOne({ where: { invoiceNumber: req.params.invoiceNumber }, transaction, lock: transaction.LOCK.UPDATE });
+    if (!invoice) throw refuse(404, 'Order not found');
+    if (req.staff.role === 'store_manager' && req.staff.store !== 'all' && invoice.store !== req.staff.store) {
+      throw refuse(403, 'You may only resubmit order sheets for your assigned store.');
+    }
+    const sheet = orderSheetOf(invoice);
+    if (!wasStopped(sheet) || sheet.archivedAt) throw refuse(409, 'Only an order whose production has been stopped can be resubmitted');
+
+    // A sheet from before items were kept is one garment described on the sheet itself.
+    const hadItems = Array.isArray(sheet.items) && sheet.items.length > 0;
+    const before = hadItems ? sheet.items : [{
+      item: sheet.item || '', pieces: sheet.pieces || 1, delivery: sheet.delivery, fabrics: sheet.fabrics || [],
+      fabric: sheet.fabric || '', fabricId: sheet.fabricId || '', fabricUnit: sheet.fabricUnit || '',
+      fabricAllocated: sheet.fabricAllocated, fabricAllocations: sheet.fabricAllocations,
+      designNotes: sheet.designNotes || '', styleImages: sheet.styleImages || [], styleVideos: sheet.styleVideos || [],
+      departments: sheet.departments || [], departmentFields: sheet.departmentFields || {},
+    }];
+    const changes = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (changes.length !== before.length) throw refuse(400, 'The garments on this order cannot be added to or removed');
+
+    const items = before.map((item, index) => {
+      const change = changes[index] || {};
+      const next = without(item, PREVIOUS_JOB_ITEM_FIELDS);
+      if (Array.isArray(change.departments)) next.departments = [...new Set(change.departments.map(String).filter(Boolean))];
+      if (change.departmentFields && typeof change.departmentFields === 'object') next.departmentFields = change.departmentFields;
+      if (typeof change.designNotes === 'string') next.designNotes = change.designNotes;
+      if (Array.isArray(change.styleImages)) next.styleImages = change.styleImages.filter(Boolean).slice(0, 5);
+      if (Array.isArray(change.styleVideos)) next.styleVideos = change.styleVideos.filter(Boolean).slice(0, 2);
+
+      const departments = next.departments || [];
+      const removed = (item.departments || []).filter((key) => !departments.includes(key));
+      if (removed.length) {
+        const released = (item.fabricAllocated || sheet.fabricAllocated)
+          && (item.fabrics || []).some((entry) => !entry.clientSupplied && removed.includes(entry.departmentKey));
+        if (released) throw refuse(409, `Fabric has been released for a department you removed from ${item.item || 'this item'}. Ask an Owner or Admin to take it off first.`);
+        // Fabric picked or brought for a removed department moves to one that is left.
+        next.fabrics = (item.fabrics || []).map((entry) => (removed.includes(entry.departmentKey) ? { ...entry, departmentKey: departments[0] } : entry));
+      }
+      return next;
+    });
+
+    const text = (value, previous) => (typeof value === 'string' ? value : previous);
+    const details = req.body?.measurementDetails;
+    const fitNote = text(req.body?.measurements, sheet.measurements || '');
+    const at = new Date().toISOString();
+    const [first] = items;
+    const nextSheet = {
+      ...without(sheet, PREVIOUS_JOB_SHEET_FIELDS),
+      items,
+      departments: first.departments,
+      departmentFields: first.departmentFields,
+      designNotes: first.designNotes || '',
+      styleImages: first.styleImages || [],
+      images: (first.styleImages || []).length,
+      styleVideos: first.styleVideos || [],
+      videos: (first.styleVideos || []).length,
+      measurements: fitNote,
+      fitNote,
+      measurementDetails: details && typeof details === 'object' && !Array.isArray(details) ? details : sheet.measurementDetails,
+      status: 'Order Sheet Confirmed',
+      tailor: 'Unassigned',
+      tailors: [],
+      fabricConfirmed: false,
+      productionLog: [...(Array.isArray(sheet.productionLog) ? sheet.productionLog : []), { action: 'Resubmitted to Production', by: req.staff.displayName, role: req.staff.role, at }],
+      updatedAt: at,
+    };
+
+    const incomplete = departmentBlockReason(nextSheet);
+    if (incomplete) throw refuse(400, `Complete the required department details: ${incomplete}`);
+
+    await invoice.update({ payload: { ...invoice.payload, orderSheet: nextSheet }, orderStatus: customerTrackingStatus(nextSheet.status) }, { transaction });
+    outcome = { invoice, nextSheet };
+  });
+
+  const { invoice, nextSheet } = outcome;
+  await notifyRoles(
+    ['production_manager'],
+    `${req.staff.displayName} resubmitted the corrected order sheet ${invoice.invoiceNumber} for ${invoice.customerName}. It is ready to assign.`,
+    { invoiceNumber: invoice.invoiceNumber, event: 'order_sheet_released' }
+  );
+  res.json({ success: true, message: `${invoice.invoiceNumber} was sent back to Production`, data: { orderSheet: nextSheet } });
 }));
 
 // A job sheet's comment thread. Everyone who touches the job reads and writes
