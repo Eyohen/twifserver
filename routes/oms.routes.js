@@ -3389,7 +3389,10 @@ router.post('/tracking/order-sheet', asyncHandler(async (req, res) => {
       // An order sheet belongs to its invoice's store. Never trust a second
       // client-selected location that can disagree with the invoice record.
       store: storeShortLabel(invoice.store),
-      status: orderSheet.status || payload.orderSheet?.status || 'Order Sheet Confirmed',
+      // A new sheet cannot arrive already finished: Ready is reached through production.
+      status: PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(orderSheet.status)
+        ? 'Order Sheet Confirmed'
+        : orderSheet.status || payload.orderSheet?.status || 'Order Sheet Confirmed',
       // Kept from the first save, so lead time is measured from the day the
       // order could have been worked rather than the day the invoice was sent.
       createdAt: (!payload.orderSheet?.archivedAt && payload.orderSheet?.createdAt) || new Date().toISOString(),
@@ -3561,6 +3564,41 @@ const mayEditInvoice = (staff, invoice) => {
 // under way. Ready/collection is the completed boundary; only then is the job
 // frozen. Fabric already deducted from inventory remains protected separately.
 const PRODUCTION_ASSIGNMENT_LOCKED_STATUSES = new Set(['Ready', 'Ready for Collection', 'Completed']);
+// Why an order cannot be marked Ready yet, or nothing. Every piece of every
+// garment has to be given to a tailor in each of its departments, and every
+// tailor given work has to have marked it ready.
+const readyBlockReason = (orderSheet = {}) => {
+  const hasItems = Array.isArray(orderSheet.items) && orderSheet.items.length > 0;
+  const nameOfDepartment = (key) => listDepartments().find((entry) => entry.key === key)?.name || key;
+  const problems = [];
+  (hasItems ? orderSheet.items : [orderSheet]).forEach((item, index) => {
+    const label = item.item || `Item ${index + 1}`;
+    const pieces = Math.max(1, Math.floor(Number(item.pieces) || 1));
+    const departments = Array.isArray(item.departments) ? item.departments : [];
+    const shares = Array.isArray(item.tailorAssignments) ? item.tailorAssignments : [];
+    if (shares.length) {
+      (departments.length ? departments : [...new Set(shares.map((line) => line.department))]).forEach((department) => {
+        const assigned = shares.filter((line) => line.department === department).reduce((sum, line) => sum + (Number(line.pieces) || 0), 0);
+        if (assigned < pieces) problems.push(`${label} (${nameOfDepartment(department)}): ${assigned} of ${pieces} pieces assigned`);
+      });
+      // A department recorded ready before shares were timed per tailor counts too.
+      const waiting = [...new Set(shares.filter((line) => !item.departmentReady?.[line.department]).map((line) => line.tailor))]
+        .filter((tailor) => !item.tailorReadyAt?.[tailor]);
+      if (waiting.length) problems.push(`${label}: ${waiting.join(', ')} ${waiting.length === 1 ? 'has' : 'have'} not marked their work ready`);
+      return;
+    }
+    // Named without shares (an older sheet): the tailors have all the pieces.
+    const named = (item.tailors || []).length
+      || (!hasItems && orderSheet.tailor && orderSheet.tailor !== 'Unassigned');
+    if (!named) { problems.push(`${label}: no tailor assigned`); return; }
+    const waiting = departments.filter((department) => !item.departmentReady?.[department]);
+    if (waiting.length) problems.push(`${label}: ${waiting.map(nameOfDepartment).join(', ')} not marked ready by the tailor`);
+  });
+  return problems.length ? problems.join('; ') : null;
+};
+
+const COMPLETED_JOB_MESSAGE = 'This job has been marked Ready, so its production details can no longer be changed. Ask an Owner or Admin if something needs correcting.';
+
 const productionAssignmentSnapshot = (orderSheet = {}) => ({
   tailor: orderSheet.tailor || '',
   tailors: Array.isArray(orderSheet.tailors) ? orderSheet.tailors : [],
@@ -3643,8 +3681,8 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
   }
   // Once the Production Manager has confirmed the order there is nothing left
   // for a tailor to mark.
-  if (isTailorOnly && req.body?.status === 'Ready'
-      && ['Ready', 'Ready for Collection', 'Completed'].includes(previousOrderSheet.status)) {
+  // Nor can a tailor reopen it by setting it In Progress.
+  if (isTailorOnly && ['Ready', 'Ready for Collection', 'Completed'].includes(previousOrderSheet.status)) {
     return res.status(409).json({ success: false, message: 'This order has already been confirmed as ready' });
   }
   if (isTailorOnly && !TAILOR_ALLOWED_STATUSES.includes(req.body?.status)) {
@@ -3652,6 +3690,10 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
       success: false,
       message: TAILOR_MAY_MARK_READY ? 'A tailor may only mark a job In Progress or Ready' : 'A tailor may only mark a job In Progress',
     });
+  }
+
+  if (isProductionManager && PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(previousOrderSheet.status)) {
+    return res.status(409).json({ success: false, message: COMPLETED_JOB_MESSAGE });
   }
 
   // Same rule on edit, but only when the store side actually changes the
@@ -3778,7 +3820,7 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
   // the whole sheet back from whatever copy it last loaded, so without this a
   // stale copy would quietly un-mark a department a tailor had just finished.
   if (!isTailorOnly) {
-    const READINESS_FIELDS = ['departmentReady', 'departmentReadyAt', 'departmentReadyBy'];
+    const READINESS_FIELDS = ['departmentReady', 'departmentReadyAt', 'departmentReadyBy', 'tailorReadyAt', 'tailorReadyBy'];
     for (const field of READINESS_FIELDS) {
       if (previousOrderSheet[field] !== undefined) proposedOrderSheet[field] = previousOrderSheet[field];
       else delete proposedOrderSheet[field];
@@ -3813,6 +3855,18 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
         ? 'Production on this order was stopped by an Owner or Admin'
         : 'This order has been collected, so its status cannot be changed',
     });
+  }
+
+  if (['Ready', 'Ready for Collection'].includes(proposedOrderSheet.status)
+      && !PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(previousOrderSheet.status)) {
+    // Judged, and saved, on the work as recorded: the request that marks a job
+    // Ready cannot also change its garments, quantities or assignments.
+    ['items', 'pieces', 'tailor', 'tailors'].forEach((field) => {
+      if (previousOrderSheet[field] !== undefined) proposedOrderSheet[field] = previousOrderSheet[field];
+      else delete proposedOrderSheet[field];
+    });
+    const unfinished = readyBlockReason(previousOrderSheet);
+    if (unfinished) return res.status(409).json({ success: false, message: `This job cannot be marked Ready yet. ${unfinished}.` });
   }
 
   const nextOrderSheet = {
@@ -4571,6 +4625,10 @@ router.patch('/jobs/:invoiceNumber/assignments', requireRole('production_manager
   }];
   const requested = Array.isArray(req.body?.items) ? req.body.items : [];
 
+  if (req.staff.role === 'production_manager' && PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(sheet.status)) {
+    return res.status(409).json({ success: false, message: COMPLETED_JOB_MESSAGE });
+  }
+
   // Assignments and unallocated fabric may change until the job is completed.
   if (PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(sheet.status)) {
     const triesToChangeFabric = requested.some((entry) => {
@@ -4661,6 +4719,30 @@ router.patch('/jobs/:invoiceNumber/assignments', requireRole('production_manager
           });
         }
       }
+    }
+    // Work handed out, or added to, has not been done yet: an earlier "ready"
+    // from that tailor or for that department no longer covers it.
+    const current = items[index];
+    const had = (tailor, department) => {
+      const line = (current.tailorAssignments || []).find((entry) => entry.tailor === tailor && entry.department === department);
+      if (line) return Number(line.pieces) || 0;
+      return !(current.tailorAssignments || []).length && (current.tailors || []).includes(tailor) ? itemPieces : 0;
+    };
+    const grown = assignments
+      ? assignments.filter((line) => line.pieces > had(line.tailor, line.department))
+      : names.filter((name) => !(current.tailors || []).includes(name)).map((tailor) => ({ tailor }));
+    // An Owner or Admin correcting a finished job is fixing the record, so what
+    // was marked ready stays.
+    if (grown.length && !PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(sheet.status)) {
+      const staleTailors = new Set(grown.map((line) => line.tailor));
+      // Names alone say nothing about departments, so all of the garment's reopen.
+      const staleDepartments = new Set(grown.flatMap((line) => (line.department ? [line.department] : departmentsOfItem)));
+      const dropping = (record, stale) => (record ? Object.fromEntries(Object.entries(record).filter(([key]) => !stale.has(key))) : record);
+      items[index] = {
+        ...current,
+        ...Object.fromEntries(['tailorReadyAt', 'tailorReadyBy'].filter((field) => current[field]).map((field) => [field, dropping(current[field], staleTailors)])),
+        ...Object.fromEntries(['departmentReady', 'departmentReadyAt', 'departmentReadyBy'].filter((field) => current[field]).map((field) => [field, dropping(current[field], staleDepartments)])),
+      };
     }
     const { tailorAssignments: previousAssignments, ...itemWithoutAssignments } = items[index];
     items[index] = {
