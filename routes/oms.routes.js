@@ -6218,7 +6218,7 @@ router.post('/push/subscribe', asyncHandler(async (req, res) => {
   const subscription = req.body?.subscription || {};
   const { endpoint, keys = {} } = subscription;
   if (!pushService.publicKey()) return res.status(503).json({ success: false, message: 'Push notifications are not set up on the server yet' });
-  if (typeof endpoint !== 'string' || !/^https:\/\//.test(endpoint) || !keys.p256dh || !keys.auth) {
+  if (typeof endpoint !== 'string' || !pushService.isPushEndpoint(endpoint) || !keys.p256dh || !keys.auth) {
     return res.status(400).json({ success: false, message: 'That is not a valid push subscription' });
   }
   // A browser keeps its endpoint when someone else signs in on it, so it moves to them.

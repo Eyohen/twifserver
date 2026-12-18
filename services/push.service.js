@@ -21,6 +21,20 @@ const configure = () => {
 
 const publicKey = () => (configure() ? process.env.VAPID_PUBLIC_KEY : null);
 
+// The server only ever sends to the push services browsers use. An address a member of
+// staff could choose freely would make this server send requests wherever they pointed it.
+const PUSH_HOSTS = ['fcm.googleapis.com', 'updates.push.services.mozilla.com', 'push.apple.com', 'web.push.apple.com', 'notify.windows.com'];
+const isPushEndpoint = (endpoint) => {
+  try {
+    const url = new URL(String(endpoint));
+    if (url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443')) return false;
+    const host = url.hostname.toLowerCase().replace(/\.$/, '');
+    return PUSH_HOSTS.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+  } catch {
+    return false;
+  }
+};
+
 // What the notification says on the lock screen, and where tapping it goes.
 const payloadFor = (notification) => ({
   title: notification.metadata?.title || 'twif',
@@ -35,7 +49,8 @@ const pushNotifications = async (db, notifications, visibleTo, send = (subscript
   if (!notifications.length || !configure()) return { sent: 0 };
   const { PushSubscription, StaffUser } = db;
   const roles = [...new Set(notifications.map((item) => item.recipientRole))];
-  const subscriptions = await PushSubscription.findAll({ where: { role: roles, ...(onlyStaffId ? { staffId: onlyStaffId } : {}) } });
+  const subscriptions = (await PushSubscription.findAll({ where: { role: roles, ...(onlyStaffId ? { staffId: onlyStaffId } : {}) } }))
+    .filter((sub) => isPushEndpoint(sub.endpoint));
   if (!subscriptions.length) return { sent: 0 };
 
   const staff = new Map((await StaffUser.findAll({ where: { id: [...new Set(subscriptions.map((sub) => sub.staffId))], status: 'active' } })).map((member) => [member.id, member]));
@@ -61,4 +76,4 @@ const pushNotifications = async (db, notifications, visibleTo, send = (subscript
   return { sent };
 };
 
-module.exports = { publicKey, pushNotifications, payloadFor, configure };
+module.exports = { isPushEndpoint, publicKey, pushNotifications, payloadFor, configure };
