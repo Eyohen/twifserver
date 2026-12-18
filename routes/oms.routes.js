@@ -2300,13 +2300,68 @@ const INVOICE_LIST_LIMIT = 1000;
 // more invoices a list holds the slower it got. The query leaves the picture out
 // instead. Rows read this way are for listing only: anything that saves a row
 // must read it again in full first, or the pictures would be saved over.
+// Style pictures are the same: each is left out of the list and marked
+// `hasImage`, and the screen that shows one asks for them on their own
+// (GET /invoices/sent/:invoiceNumber/style-images). They were most of what a list
+// weighed. Saving a list's copy back cannot lose them: see keepStoredStyleImages.
+const withoutImage = (alias) => `CASE WHEN jsonb_typeof(${alias}) = 'object' THEN (${alias} - 'dataUrl') || jsonb_build_object('hasImage', ${alias} ? 'dataUrl') ELSE ${alias} END`;
+const withoutImages = (list) => `COALESCE((SELECT jsonb_agg(${withoutImage('im')}) FROM jsonb_array_elements(${list}) im), '[]'::jsonb)`;
 const LIST_ATTRIBUTES = {
   exclude: ['payload'],
-  include: [[db.sequelize.literal(`CASE WHEN jsonb_typeof("SentInvoice"."payload"->'paymentEvidence') = 'array'
-    THEN jsonb_set("SentInvoice"."payload", '{paymentEvidence}', COALESCE((
-      SELECT jsonb_agg(CASE WHEN jsonb_typeof(e) = 'object' THEN e - 'dataUrl' ELSE e END)
-      FROM jsonb_array_elements("SentInvoice"."payload"->'paymentEvidence') e), '[]'::jsonb))
-    ELSE "SentInvoice"."payload" END`), 'payload']],
+  include: [[db.sequelize.literal(`(SELECT p3 FROM (SELECT "SentInvoice"."payload" AS p0) s0,
+    LATERAL (SELECT CASE WHEN jsonb_typeof(p0->'paymentEvidence') = 'array'
+      THEN jsonb_set(p0, '{paymentEvidence}', COALESCE((
+        SELECT jsonb_agg(CASE WHEN jsonb_typeof(e) = 'object' THEN e - 'dataUrl' ELSE e END)
+        FROM jsonb_array_elements(p0->'paymentEvidence') e), '[]'::jsonb))
+      ELSE p0 END AS p1) s1,
+    LATERAL (SELECT CASE WHEN jsonb_typeof(p1->'orderSheet'->'items') = 'array'
+      THEN jsonb_set(p1, '{orderSheet,items}', COALESCE((
+        SELECT jsonb_agg(CASE WHEN jsonb_typeof(i->'styleImages') = 'array'
+          THEN jsonb_set(i, '{styleImages}', ${withoutImages("i->'styleImages'")}) ELSE i END)
+        FROM jsonb_array_elements(p1->'orderSheet'->'items') i), '[]'::jsonb))
+      ELSE p1 END AS p2) s2,
+    LATERAL (SELECT CASE WHEN jsonb_typeof(p2->'orderSheet'->'styleImages') = 'array'
+      THEN jsonb_set(p2, '{orderSheet,styleImages}', ${withoutImages("p2->'orderSheet'->'styleImages'")})
+      ELSE p2 END AS p3) s3)`), 'payload']],
+};
+
+// The pictures of one order, apart from the list: by garment, in order, with the
+// pictures on the sheet itself. Who may see the order is who may see it listed.
+router.get('/invoices/sent/:invoiceNumber/style-images', asyncHandler(async (req, res) => {
+  const invoice = await SentInvoice.findOne({ where: { invoiceNumber: req.params.invoiceNumber } });
+  if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found' });
+  const scopedToOwnStore = req.staff?.role === 'store_manager' && req.staff.store && req.staff.store !== 'all';
+  if (scopedToOwnStore && invoice.store !== req.staff.store) return res.status(404).json({ success: false, message: 'Invoice not found' });
+  const sheet = invoice.payload?.orderSheet || {};
+  if (req.staff?.role === 'tailor' && !tailorHasDepartmentWork(req.staff, sheet)) return res.status(404).json({ success: false, message: 'Invoice not found' });
+  if (invoice.payload?.archivedAt && !['owner', 'admin'].includes(req.staff?.role)) return res.status(404).json({ success: false, message: 'Invoice not found' });
+  const pictures = (list) => (Array.isArray(list) ? list : []);
+  res.json({ success: true, data: {
+    sheet: pictures(sheet.styleImages),
+    items: pictures(sheet.items).map((item) => pictures(item?.styleImages)),
+  } });
+}));
+
+// A copy of an order taken from a list has its pictures marked, not included. A
+// save sent back with them still marked keeps the ones already stored, so
+// nothing a screen did not load can be saved over.
+const keepStoredStyleImages = (incoming, stored) => {
+  const restore = (list, from) => (Array.isArray(list)
+    ? list.map((image, index) => {
+      if (!image || typeof image !== 'object' || image.dataUrl || !image.hasImage) return image;
+      const kept = Array.isArray(from) ? from[index] : null;
+      return kept?.dataUrl ? kept : null;
+    })
+    : list);
+  if (!incoming || typeof incoming !== 'object') return incoming;
+  const next = { ...incoming };
+  if (Array.isArray(next.styleImages)) next.styleImages = restore(next.styleImages, stored?.styleImages);
+  if (Array.isArray(next.items)) {
+    next.items = next.items.map((item, index) => (item && Array.isArray(item.styleImages)
+      ? { ...item, styleImages: restore(item.styleImages, stored?.items?.[index]?.styleImages) }
+      : item));
+  }
+  return next;
 };
 
 router.get('/invoices/sent', asyncHandler(async (req, res) => {
@@ -3597,6 +3652,10 @@ const readyBlockReason = (orderSheet = {}) => {
   return problems.length ? problems.join('; ') : null;
 };
 
+// A finished job's fabric is the record of what was used. Owner and Admin may
+// still correct it; nobody else may.
+const mayCorrectFinishedJob = (staff) => ['owner', 'admin'].includes(staff?.role);
+
 const COMPLETED_JOB_MESSAGE = 'This job has been marked Ready, so its production details can no longer be changed. Ask an Owner or Admin if something needs correcting.';
 
 const productionAssignmentSnapshot = (orderSheet = {}) => ({
@@ -3814,7 +3873,7 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
   }
 
   // previousOrderSheet keeps any archive state, since it is no longer overwritable here.
-  const proposedOrderSheet = { ...previousOrderSheet, ...withoutArchiveFields(incomingChanges) };
+  const proposedOrderSheet = { ...previousOrderSheet, ...keepStoredStyleImages(withoutArchiveFields(incomingChanges), previousOrderSheet) };
   // Which departments are ready, and when, is recorded by the server when a
   // tailor marks them, and by nothing else. A production or store save echoes
   // the whole sheet back from whatever copy it last loaded, so without this a
@@ -4459,7 +4518,7 @@ router.patch('/jobs/:invoiceNumber/fabrics', requireRole('inventory_manager', 'p
   if (!invoice) return res.status(404).json({ success: false, message: 'Order not found' });
   const sheet = orderSheetOf(invoice);
   if (!sheet?.status) return res.status(404).json({ success: false, message: 'This order has no order sheet yet' });
-  if (PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(sheet.status)) {
+  if (PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(sheet.status) && !mayCorrectFinishedJob(req.staff)) {
     return res.status(409).json({ success: false, message: 'Fabric is locked once the order is completed' });
   }
   const items = Array.isArray(sheet.items) && sheet.items.length ? [...sheet.items] : null;
@@ -4629,8 +4688,9 @@ router.patch('/jobs/:invoiceNumber/assignments', requireRole('production_manager
     return res.status(409).json({ success: false, message: COMPLETED_JOB_MESSAGE });
   }
 
-  // Assignments and unallocated fabric may change until the job is completed.
-  if (PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(sheet.status)) {
+  // Assignments and unallocated fabric may change until the job is completed,
+  // and after that only an Owner or Admin may correct them.
+  if (PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(sheet.status) && !mayCorrectFinishedJob(req.staff)) {
     const triesToChangeFabric = requested.some((entry) => {
       if (!Array.isArray(entry.fabrics)) return false;
       const index = Number(entry.index);
@@ -5106,7 +5166,11 @@ router.post('/jobs/:invoiceNumber/resubmit', requireRole('store_manager', 'owner
       if (Array.isArray(change.departments)) next.departments = [...new Set(change.departments.map(String).filter(Boolean))];
       if (change.departmentFields && typeof change.departmentFields === 'object') next.departmentFields = change.departmentFields;
       if (typeof change.designNotes === 'string') next.designNotes = change.designNotes;
-      if (Array.isArray(change.styleImages)) next.styleImages = change.styleImages.filter(Boolean).slice(0, 5);
+      if (change.delivery !== undefined) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(String(change.delivery))) throw refuse(400, `Choose a delivery date for ${item.item || `item ${index + 1}`}`);
+        next.delivery = String(change.delivery);
+      }
+      if (Array.isArray(change.styleImages)) next.styleImages = keepStoredStyleImages({ styleImages: change.styleImages }, { styleImages: item.styleImages }).styleImages.filter(Boolean).slice(0, 5);
       if (Array.isArray(change.styleVideos)) next.styleVideos = change.styleVideos.filter(Boolean).slice(0, 2);
 
       const departments = next.departments || [];
@@ -5132,6 +5196,7 @@ router.post('/jobs/:invoiceNumber/resubmit', requireRole('store_manager', 'owner
       departments: first.departments,
       departmentFields: first.departmentFields,
       designNotes: first.designNotes || '',
+      delivery: first.delivery || sheet.delivery,
       styleImages: first.styleImages || [],
       images: (first.styleImages || []).length,
       styleVideos: first.styleVideos || [],
@@ -5769,7 +5834,7 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
     const invoice = await SentInvoice.findByPk(sourceInvoice.id, { transaction, lock: transaction.LOCK.UPDATE });
     const payload = invoice.payload || {};
     const orderSheet = payload.orderSheet || {};
-    if (PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(orderSheet.status)) {
+    if (PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(orderSheet.status) && !mayCorrectFinishedJob(req.staff)) {
       const error = new Error('Fabric allocation is locked once the order is completed');
       error.status = 409;
       throw error;
@@ -5962,7 +6027,7 @@ router.post('/fabrics/allocate/release', requireRole('owner', 'admin'), asyncHan
     const invoice = await SentInvoice.findByPk(sourceInvoice.id, { transaction, lock: transaction.LOCK.UPDATE });
     const payload = invoice.payload || {};
     const orderSheet = payload.orderSheet || {};
-    if (PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(orderSheet.status)) {
+    if (PRODUCTION_ASSIGNMENT_LOCKED_STATUSES.has(orderSheet.status) && !mayCorrectFinishedJob(req.staff)) {
       const error = new Error('Fabric allocation is locked once the order is completed');
       error.status = 409;
       throw error;
@@ -6514,7 +6579,7 @@ router.get('/tailor-targets/me/jobs', requireRole('tailor', 'owner', 'admin', 'p
   const mine = tailorDepartmentsOf(tailorStaff);
 
   await tailorTargets.ensureReadyDates(db);
-  const rows = await tailorTargets.jobsCompletedBy(db, name, bounds);
+  const rows = await tailorTargets.jobsCompletedBy(db, tailorTargets.asTailor(name, tailorStaff), bounds);
   const jobs = rows.map((row) => {
     const sheet = row.sheet || {};
     const items = Array.isArray(row.items) ? row.items : [];
@@ -6559,7 +6624,8 @@ router.get('/tailor-targets/me/jobs', requireRole('tailor', 'owner', 'admin', 'p
       status: sheet.status,
       // What this order added to the week's figure.
       pieces: row.pieces,
-      completedAt: sheet.readyAt,
+      // When the tailor marked their own work ready, not when Production confirmed the order.
+      completedAt: row.finishedAt || sheet.readyAt,
       startedOn: sheet.createdAt || null,
       dueDate: lines.map((line) => line.tailorDueDate).filter(Boolean).sort()[0] || sheet.tailorDueDate || '',
       productionNote: sheet.productionNote || '',
