@@ -13,6 +13,8 @@ const { refreshStoreCache, listStores, storeKeys, normalizeStoreKey } = require(
 const { refreshDepartmentCache, listDepartments, withAdditionalInformation } = require('../utils/departmentDirectory');
 const { sendEmail } = require('../services/email.service');
 const cloudinaryService = require('../services/cloudinary.service');
+const { offloadStyleImages } = require('../utils/styleImageOffload');
+const pushService = require('../services/push.service');
 const { phoneKey, samePhone } = require('../utils/phone');
 
 const { signStaffToken, requireStaff, requireRole } = require('../middleware/staffAuth');
@@ -93,14 +95,19 @@ const TITLE_BY_EVENT = {
 
 const escapeHtmlText = (value) => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-const notifyRoles = (roles, message, metadata = {}) => Promise.all(
-  roles.map((recipientRole) => OmsNotification.create({
-    recipientRole,
-    channel: CHANNEL_BY_EVENT[metadata.event] || 'System',
-    message,
-    metadata: { title: TITLE_BY_EVENT[metadata.event] || 'Notification', ...metadata },
-  }))
-);
+const notifyRoles = async (roles, message, metadata = {}) => {
+  const created = await Promise.all(
+    roles.map((recipientRole) => OmsNotification.create({
+      recipientRole,
+      channel: CHANNEL_BY_EVENT[metadata.event] || 'System',
+      message,
+      metadata: { title: TITLE_BY_EVENT[metadata.event] || 'Notification', ...metadata },
+    }))
+  );
+  // Also sent to phones and browsers, after the request's own work is done.
+  pushService.pushNotifications(db, created, notificationVisibleTo).catch((error) => console.error('Push notifications failed:', error?.message));
+  return created;
+};
 
 const asyncHandler = (handler) => async (req, res, next) => {
   try {
@@ -3440,7 +3447,7 @@ router.post('/tracking/order-sheet', asyncHandler(async (req, res) => {
     trackingUrl: payload.trackingUrl || trackingUrlForToken(resolvedToken),
     orderSheet: {
       ...(payload.orderSheet?.archivedAt ? {} : (payload.orderSheet || {})),
-      ...withoutArchiveFields(orderSheet),
+      ...(await offloadStyleImages(withoutArchiveFields(orderSheet))),
       // An order sheet belongs to its invoice's store. Never trust a second
       // client-selected location that can disagree with the invoice record.
       store: storeShortLabel(invoice.store),
@@ -3929,7 +3936,7 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
   }
 
   const nextOrderSheet = {
-    ...proposedOrderSheet,
+    ...(await offloadStyleImages(proposedOrderSheet)),
     updatedAt: new Date().toISOString(),
   };
   SERVER_OWNED_SHEET_FIELDS.filter((field) => field !== 'fabricConfirmLog' && !field.startsWith('fabricConfirmed')).forEach((field) => {
@@ -5214,6 +5221,7 @@ router.post('/jobs/:invoiceNumber/resubmit', requireRole('store_manager', 'owner
 
     const incomplete = departmentBlockReason(nextSheet);
     if (incomplete) throw refuse(400, `Complete the required department details: ${incomplete}`);
+    Object.assign(nextSheet, await offloadStyleImages(nextSheet));
 
     await invoice.update({ payload: { ...invoice.payload, orderSheet: nextSheet }, orderStatus: customerTrackingStatus(nextSheet.status) }, { transaction });
     outcome = { invoice, nextSheet };
@@ -6192,6 +6200,48 @@ const notificationsForStoreManager = async (items, staff) => {
       && normalizeStoreKey(metadata.store) === assignedStore;
   });
 };
+
+// The inbox's own rule for who sees a notification, used to decide who is pushed it.
+const notificationVisibleTo = async (notification, staff) => {
+  if (staff.role === 'tailor') return (await notificationsForTailor([notification], staff)).length > 0;
+  if (staff.role === 'store_manager') return (await notificationsForStoreManager([notification], staff)).length > 0;
+  return true;
+};
+
+// Phones and browsers a member of staff has allowed notifications on.
+router.get('/push/public-key', asyncHandler(async (req, res) => {
+  const key = pushService.publicKey();
+  res.json({ success: true, data: { enabled: Boolean(key), publicKey: key } });
+}));
+
+router.post('/push/subscribe', asyncHandler(async (req, res) => {
+  const subscription = req.body?.subscription || {};
+  const { endpoint, keys = {} } = subscription;
+  if (!pushService.publicKey()) return res.status(503).json({ success: false, message: 'Push notifications are not set up on the server yet' });
+  if (typeof endpoint !== 'string' || !/^https:\/\//.test(endpoint) || !keys.p256dh || !keys.auth) {
+    return res.status(400).json({ success: false, message: 'That is not a valid push subscription' });
+  }
+  // A browser keeps its endpoint when someone else signs in on it, so it moves to them.
+  const values = { staffId: req.staff.id, role: req.staff.role, endpoint, p256dh: String(keys.p256dh), auth: String(keys.auth), userAgent: String(req.get('user-agent') || '').slice(0, 300) };
+  const existing = await db.PushSubscription.findOne({ where: { endpoint } });
+  if (existing) await existing.update(values); else await db.PushSubscription.create(values);
+  res.json({ success: true, data: { subscribed: true } });
+}));
+
+router.post('/push/unsubscribe', asyncHandler(async (req, res) => {
+  const endpoint = String(req.body?.endpoint || '');
+  if (endpoint) await db.PushSubscription.destroy({ where: { endpoint, staffId: req.staff.id } });
+  res.json({ success: true, data: { subscribed: false } });
+}));
+
+// So someone can check their own phone is set up, without waiting for a real event.
+router.post('/push/test', asyncHandler(async (req, res) => {
+  const mine = await db.PushSubscription.count({ where: { staffId: req.staff.id } });
+  if (!mine) return res.status(409).json({ success: false, message: 'This device is not subscribed yet' });
+  const note = { id: `test-${Date.now()}`, recipientRole: req.staff.role, message: 'Push notifications are working on this device.', metadata: { title: 'twif' } };
+  const result = await pushService.pushNotifications(db, [note], async () => true, undefined, { onlyStaffId: req.staff.id });
+  res.json({ success: true, data: { sent: result.sent } });
+}));
 
 router.get('/notifications', asyncHandler(async (req, res) => {
   const role = req.staff?.role;
