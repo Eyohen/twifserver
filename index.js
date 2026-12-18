@@ -89,6 +89,15 @@ app.use(rateLimit({
   legacyHeaders: false,
 }));
 
+// An order sheet carries its style pictures in the request, and one with a dozen
+// garments runs well past the general limit below. Only a signed-in request is
+// read at this size; the route then checks the sign-in itself.
+const orderSheetBody = express.json({ limit: '30mb' });
+app.use(
+  ['/api/oms/tracking/order-sheet', /^\/api\/oms\/jobs\/[^/]+\/resubmit/],
+  (req, res, next) => (req.headers.authorization ? orderSheetBody(req, res, next) : next()),
+);
+
 // Shopify's webhook HMAC is computed over the exact raw bytes of the
 // request body — re-serialising req.body as JSON afterward isn't
 // guaranteed to reproduce them. This captures the raw buffer alongside
