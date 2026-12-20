@@ -2213,7 +2213,14 @@ const discountBlocksInvoice = (payload = {}) => {
   return !!record && record.status !== 'Approved';
 };
 
-const DISCOUNT_BLOCKED_MESSAGE = 'This invoice has a discount that is waiting for an Owner or Admin to approve it, so it cannot be sent or downloaded yet.';
+const DISCOUNT_BLOCKED_MESSAGE = 'This invoice has a discount that is waiting for an Owner or Admin to approve it, so it cannot be downloaded or shared yet.';
+const DISCOUNT_REJECTED_MESSAGE = 'The discount on this invoice was rejected, so it cannot be approved for payment until the discount is corrected and approved.';
+// Payment review and invoice approval wait for the discount decision. Nobody skips it:
+// not Accounts, and not an Owner or Admin approving the payment before the discount.
+const discountHoldsApproval = (payload) => {
+  if (!discountBlocksInvoice(payload)) return null;
+  return payload.discountApproval?.status === 'Rejected' ? DISCOUNT_REJECTED_MESSAGE : DISCOUNT_BLOCKED_MESSAGE.replace('cannot be downloaded or shared yet', 'cannot be approved for payment yet');
+};
 
 router.post('/invoices/html-preview', asyncHandler(async (req, res) => {
   const payload = buildInvoiceHtmlPayload(req.body);
@@ -2850,7 +2857,7 @@ router.post('/invoices/send-email', asyncHandler(async (req, res) => {
     const savedInvoice = await SentInvoice.findOne({ where: { invoiceNumber: payload.invoiceNumber } });
     return res.status(201).json({
       success: true,
-      message: discountBlocked ? 'Invoice saved. It is waiting for the discount to be approved, so it has not been emailed.' : 'Invoice saved',
+      message: discountBlocked ? (skipEmail || !recipientEmail ? 'Invoice saved. It is waiting for the discount to be approved.' : `Invoice saved, but not emailed. ${DISCOUNT_BLOCKED_MESSAGE}`) : 'Invoice saved',
       data: {
         invoiceNumber: payload.invoiceNumber,
         discountPending: discountBlocked,
@@ -2916,6 +2923,11 @@ router.patch('/invoices/:invoiceNumber/account-approval', requireRole('accounts'
     });
   }
   const payload = invoice.payload || {};
+
+  if (status === 'Approved') {
+    const held = discountHoldsApproval(payload);
+    if (held) return res.status(409).json({ success: false, message: held });
+  }
 
   // Older clients could type any store-credit figure without proving the
   // customer owned it. Never let Accounts approve one of those invoices: new
@@ -3045,6 +3057,10 @@ router.patch('/invoices/:invoiceNumber/payments/:paymentId/review', requireRole(
   const { history, index, entry } = findPayment(invoice, req.params.paymentId);
   if (!entry || !entry.reviewStatus) {
     return res.status(404).json({ success: false, message: 'That payment is not waiting for review' });
+  }
+  if (status === 'Approved') {
+    const held = discountHoldsApproval(invoice.payload || {});
+    if (held) return res.status(409).json({ success: false, message: held });
   }
   if (entry.reviewStatus === 'Approved') {
     return res.status(409).json({ success: false, message: 'This payment has already been approved' });
@@ -3935,6 +3951,13 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
     if (unfinished) return res.status(409).json({ success: false, message: `This job cannot be marked Ready yet. ${unfinished}.` });
   }
 
+  // Which garments an order has is the Owner's and Admin's to change, not the store's.
+  const previousGarments = Array.isArray(previousOrderSheet.items) ? previousOrderSheet.items : [];
+  const proposedGarments = Array.isArray(proposedOrderSheet.items) ? proposedOrderSheet.items : [];
+  if (req.staff?.role === 'store_manager' && previousGarments.length && proposedGarments.length !== previousGarments.length) {
+    return res.status(403).json({ success: false, message: 'Only an Owner or Admin can add garments to an order sheet or take them off.' });
+  }
+
   const nextOrderSheet = {
     ...(await offloadStyleImages(proposedOrderSheet)),
     updatedAt: new Date().toISOString(),
@@ -3943,6 +3966,26 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
     if (previousOrderSheet[field] !== undefined) nextOrderSheet[field] = previousOrderSheet[field];
     else delete nextOrderSheet[field];
   });
+
+  // The activity record of garments added or taken off, by name: who and when.
+  if (['owner', 'admin'].includes(req.staff?.role) && previousGarments.length && proposedGarments.length) {
+    const tally = (list) => list.reduce((counts, entry) => counts.set(String(entry?.item || 'Garment'), (counts.get(String(entry?.item || 'Garment')) || 0) + 1), new Map());
+    const was = tally(previousGarments);
+    const now = tally(proposedGarments);
+    const removedGarments = [];
+    const addedGarments = [];
+    for (const [name, count] of was) for (let n = now.get(name) || 0; n < count; n += 1) removedGarments.push(previousGarments.find((entry) => String(entry?.item || 'Garment') === name));
+    for (const [name, count] of now) for (let n = was.get(name) || 0; n < count; n += 1) addedGarments.push(proposedGarments.find((entry) => String(entry?.item || 'Garment') === name));
+    if (addedGarments.length || removedGarments.length) {
+      const at = nextOrderSheet.updatedAt;
+      const entries = garmentChangeEntries(addedGarments, removedGarments, req.staff, at);
+      nextOrderSheet.productionLog = [...(Array.isArray(previousOrderSheet.productionLog) ? previousOrderSheet.productionLog : []), ...entries];
+      nextOrderSheet.itemChanges = [
+        ...(Array.isArray(previousOrderSheet.itemChanges) ? previousOrderSheet.itemChanges : []),
+        ...entries.map((entry) => ({ ...entry, kind: entry.action.startsWith('Added') ? 'added' : 'removed' })),
+      ];
+    }
+  }
 
   // Who confirmed the fabric, and when. The log is the server's: whatever the
   // screen echoes back is replaced by what was recorded, and each change of the
@@ -5143,6 +5186,13 @@ const everStopped = (sheet) => sheet.status === 'Stopped'
   || (sheet.productionLog || []).some((entry) => ['Production stopped', 'Resubmitted to Production'].includes(entry.action));
 const without = (source, fields) => Object.fromEntries(Object.entries(source).filter(([key]) => !fields.includes(key)));
 
+// The activity record of garments added to or taken off an order sheet: who, what, when.
+const garmentChangeEntries = (added, removed, staff, at) => [
+  ...removed.map((item) => ({ action: `Removed garment: ${item.item || 'Garment'} × ${toPositivePieces(item.pieces)}`, by: staff.displayName, role: staff.role, at })),
+  ...added.map((item) => ({ action: `Added garment: ${item.item || 'Garment'} × ${toPositivePieces(item.pieces)}`, by: staff.displayName, role: staff.role, at })),
+];
+const toPositivePieces = (value) => Math.max(1, Math.floor(Number(value) || 1));
+
 router.post('/jobs/:invoiceNumber/resubmit', requireRole('store_manager', 'owner', 'admin'), asyncHandler(async (req, res) => {
   const refuse = (status, message) => Object.assign(new Error(message), { status });
   let outcome;
@@ -5164,11 +5214,51 @@ router.post('/jobs/:invoiceNumber/resubmit', requireRole('store_manager', 'owner
       designNotes: sheet.designNotes || '', styleImages: sheet.styleImages || [], styleVideos: sheet.styleVideos || [],
       departments: sheet.departments || [], departmentFields: sheet.departmentFields || {},
     }];
-    const changes = Array.isArray(req.body?.items) ? req.body.items : [];
-    if (changes.length !== before.length) throw refuse(400, 'The garments on this order cannot be added to or removed');
+    const changes = (Array.isArray(req.body?.items) ? req.body.items : []).map((change) => (change && typeof change === 'object' ? change : {}));
+    // Each entry is either one of the garments already on the order (by its place in the
+    // old list) or a new one. Only an Owner or Admin may change which garments there are.
+    const sources = changes.map((change, position) => (change.isNew === true ? null : (Number.isInteger(change.sourceIndex) ? change.sourceIndex : position)));
+    const kept = sources.filter((source) => source !== null);
+    const listChanged = changes.length !== before.length || sources.some((source, position) => source !== position);
+    if (listChanged && !['owner', 'admin'].includes(req.staff.role)) {
+      throw refuse(403, 'Only an Owner or Admin can add garments to an order sheet or take them off.');
+    }
+    if (!changes.length) throw refuse(400, 'An order sheet needs at least one garment.');
+    if (kept.some((source) => !Number.isInteger(source) || source < 0 || source >= before.length) || new Set(kept).size !== kept.length) {
+      throw refuse(400, 'That change to the garments could not be understood. Reload the order sheet and try again.');
+    }
+    const takenOff = before.filter((_, position) => !kept.includes(position));
+    const allocatedGarment = takenOff.find((item) => item.fabricAllocated || (Array.isArray(item.fabricAllocations) && item.fabricAllocations.length));
+    if (allocatedGarment) {
+      throw refuse(409, `Fabric has been released for ${allocatedGarment.item || 'a garment you are taking off'}. Take the fabric off it on the Production page first.`);
+    }
 
-    const items = before.map((item, index) => {
-      const change = changes[index] || {};
+    const newGarment = (change) => {
+      const name = String(change.item || '').trim().slice(0, 160);
+      if (!name) throw refuse(400, 'Name the garment you are adding.');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(change.delivery || ''))) throw refuse(400, `Choose a delivery date for ${name}`);
+      const objectsOnly = (list) => (Array.isArray(list) ? list.filter((entry) => entry && typeof entry === 'object') : []);
+      return {
+        item: name,
+        pieces: Math.max(1, Math.floor(Number(change.pieces) || 1)),
+        delivery: String(change.delivery),
+        departments: Array.isArray(change.departments) ? [...new Set(change.departments.map(String).filter(Boolean))] : [],
+        departmentFields: change.departmentFields && typeof change.departmentFields === 'object' && !Array.isArray(change.departmentFields) ? change.departmentFields : {},
+        designNotes: typeof change.designNotes === 'string' ? change.designNotes : '',
+        styleImages: objectsOnly(change.styleImages).slice(0, 5),
+        styleVideos: objectsOnly(change.styleVideos).slice(0, 2),
+        fabrics: objectsOnly(change.fabrics),
+        fabric: String(change.fabric || ''),
+        fabricId: String(change.fabricId || ''),
+        fabricUnit: String(change.fabricUnit || ''),
+        fabricRequirement: change.fabricRequirement && typeof change.fabricRequirement === 'object' ? change.fabricRequirement : null,
+      };
+    };
+
+    const items = changes.map((change, position) => {
+      if (sources[position] === null) return newGarment(change);
+      const index = sources[position];
+      const item = before[index];
       const next = without(item, PREVIOUS_JOB_ITEM_FIELDS);
       if (Array.isArray(change.departments)) next.departments = [...new Set(change.departments.map(String).filter(Boolean))];
       if (change.departmentFields && typeof change.departmentFields === 'object') next.departmentFields = change.departmentFields;
@@ -5191,6 +5281,9 @@ router.post('/jobs/:invoiceNumber/resubmit', requireRole('store_manager', 'owner
       }
       return next;
     });
+    const addedGarments = items.filter((_, position) => sources[position] === null);
+    const addedProblem = addedGarments.length ? fabricBlockReason({ items: addedGarments }) : '';
+    if (addedProblem) throw refuse(400, addedProblem);
 
     const text = (value, previous) => (typeof value === 'string' ? value : previous);
     const details = req.body?.measurementDetails;
@@ -5215,7 +5308,15 @@ router.post('/jobs/:invoiceNumber/resubmit', requireRole('store_manager', 'owner
       tailor: 'Unassigned',
       tailors: [],
       fabricConfirmed: false,
-      productionLog: [...(Array.isArray(sheet.productionLog) ? sheet.productionLog : []), { action: 'Resubmitted to Production', by: req.staff.displayName, role: req.staff.role, at }],
+      productionLog: [
+        ...(Array.isArray(sheet.productionLog) ? sheet.productionLog : []),
+        ...garmentChangeEntries(addedGarments, takenOff, req.staff, at),
+        { action: 'Resubmitted to Production', by: req.staff.displayName, role: req.staff.role, at },
+      ],
+      itemChanges: [
+        ...(Array.isArray(sheet.itemChanges) ? sheet.itemChanges : []),
+        ...garmentChangeEntries(addedGarments, takenOff, req.staff, at).map((entry) => ({ ...entry, kind: entry.action.startsWith('Added') ? 'added' : 'removed' })),
+      ],
       updatedAt: at,
     };
 
@@ -5715,9 +5816,16 @@ router.post('/fabrics/:id/edit-requests', requireRole('inventory_manager'), asyn
 router.get('/inventory-edit-requests', asyncHandler(async (req, res) => {
   const where = req.query.status ? { status: req.query.status } : {};
   const requests = await InventoryEditRequest.findAll({ where, order: [['createdAt', 'DESC']] });
-  const fabrics = await Fabric.findAll({ where: { id: requests.map((request) => request.fabricId) } });
+  // The queue shows each item's name and what is asked to change. A fabric's own record
+  // carries its photo, and a request can carry a new one: sent for hundreds of requests
+  // those made this page take far longer to load than the figures on it needed.
+  const fabrics = await Fabric.findAll({ where: { id: [...new Set(requests.map((request) => request.fabricId))] }, attributes: ['id', 'name'] });
   const byId = new Map(fabrics.map((fabric) => [fabric.id, fabric]));
-  res.json({ success: true, data: { requests: requests.map((request) => ({ ...request.toJSON(), fabric: byId.get(request.fabricId) || null })) } });
+  const lightChanges = (changes) => Object.fromEntries(Object.entries(changes || {}).map(([key, value]) => [
+    key,
+    typeof value === 'string' && value.length > 500 && /^data:/i.test(value) ? 'New photo' : value,
+  ]));
+  res.json({ success: true, data: { requests: requests.map((request) => ({ ...request.toJSON(), proposedChanges: lightChanges(request.proposedChanges), fabric: byId.get(request.fabricId) || null })) } });
 }));
 
 router.patch('/inventory-edit-requests/:id/review', requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
