@@ -10,10 +10,14 @@
 // two jobs, and a tailor given 2 of a garment's 7 pieces is credited with 2.
 // A piece counts for a tailor only when that tailor marks their own work ready;
 // the Production Manager confirming the order does not add to anyone's target.
-// It stays in the week of the date Production gave that tailor to finish it, however
-// late it is finished, and the day it was actually marked ready decides On Time or
-// Delayed. A job with no date given for the tailor counts in the week it was finished.
-// Nothing carries from one week to the next: each week is a count of its own
+// It belongs to the week in which Production, the Owner or an Admin gave that tailor
+// the pieces, however late it is finished: the day they were handed over is the only
+// thing that picks the week. The order's own date and the due date play no part in it.
+// The due date and the day the tailor marked the work ready decide On Time or Delayed.
+// Pieces handed to the same tailor on different days are counted in the week of each.
+// Work from before the handover day was kept is placed as it was before (by its due day,
+// or the day it was finished) until its day can be recovered from the notice the tailor
+// was sent. Nothing carries from one week to the next: each week is a count of its own
 // pieces against the target in force for it.
 
 const WAT_OFFSET_MS = 60 * 60 * 1000;
@@ -114,9 +118,9 @@ const linesOfJob = (job, tailor) => {
   const legacyAt = FINISHED_STATES.includes(job.status) && job.readyAt && new Date(job.readyAt) < READY_RULE_SINCE
     ? new Date(job.readyAt).toISOString() : '';
   const lines = [];
-  const add = (pieces, dueDate, readyAt, item) => {
+  const add = (pieces, dueDate, readyAt, item, allocatedAt = '') => {
     const at = readyAt || legacyAt;
-    if (pieces > 0 && at) lines.push({ pieces, dueDate: dueDate || '', readyAt: at, item });
+    if (pieces > 0 && at) lines.push({ pieces, dueDate: dueDate || '', readyAt: at, allocatedAt: allocatedAt || '', item });
   };
   for (const item of items) {
     const shares = Array.isArray(item?.tailorAssignments) ? item.tailorAssignments : [];
@@ -126,7 +130,21 @@ const linesOfJob = (job, tailor) => {
       if (!own.length) continue;
       const finished = item.tailorReadyAt?.[name]
         || latest(own.filter((line) => item.departmentReady?.[line.department]).map((line) => item.departmentReadyAt?.[line.department]));
-      add(piecesOfItem(item, name), earliest(own.map((line) => line.dueDate)), finished, item);
+      const total = piecesOfItem(item, name);
+      const due = earliest(own.map((line) => line.dueDate));
+      // The batches handed over, from the department they have most pieces in (a suit's
+      // jacket and trouser work are on the same pieces, so one department's batches are the pieces').
+      const main = own.reduce((best, line) => (asPieces(line.pieces) > asPieces(best.pieces) ? line : best), own[0]);
+      let batches = Array.isArray(main.allocations) && main.allocations.length
+        ? main.allocations.map((batch) => ({ at: batch.at || '', pieces: Number(batch.pieces) || 0 })).filter((batch) => batch.pieces > 0)
+        : [{ at: main.assignedAt || '', pieces: total }];
+      const given = batches.reduce((sum, batch) => sum + batch.pieces, 0);
+      // Should the batches not add up to the pieces, the last one takes the difference.
+      if (given !== total) {
+        const others = batches.slice(0, -1).reduce((sum, batch) => sum + batch.pieces, 0);
+        batches = total - others > 0 ? [...batches.slice(0, -1), { ...batches[batches.length - 1], pieces: total - others }] : [{ at: batches[0]?.at || '', pieces: total }];
+      }
+      batches.forEach((batch) => add(batch.pieces, due, finished, item, batch.at));
       continue;
     }
     if (!(Array.isArray(item?.tailors) && item.tailors.includes(name))) continue;
@@ -134,7 +152,8 @@ const linesOfJob = (job, tailor) => {
     const done = theirs.length && theirs.every((department) => item.departmentReady?.[department]);
     add(asPieces(item.pieces),
       earliest(theirs.map((department) => item.tailorDueDates?.[department] || item.tailorDueDate)) || item.tailorDueDate || '',
-      done ? latest(theirs.map((department) => item.departmentReadyAt?.[department])) : '', item);
+      done ? latest(theirs.map((department) => item.departmentReadyAt?.[department])) : '', item,
+      item.tailorAssignedAt?.[name] || '');
   }
   // An older sheet that names its tailor only as a whole.
   const onSheet = job.sheetTailor === name || (Array.isArray(job.sheetTailors) && job.sheetTailors.includes(name));
@@ -146,15 +165,25 @@ const linesOfJob = (job, tailor) => {
   return lines;
 };
 
-// The moment a line belongs to: its due day, or the day it was finished where no
-// date was given. Work finished before its due week counts in the week it was
-// finished, since a week still to come has no figure to add it to; work finished
-// after its due week stays in the week it was due.
+// The moment a line belongs to: the day it was allocated to the tailor. Where that was
+// never recorded (work from before it was kept and with no assignment notice to read it
+// from), it is placed as it used to be: its due day, or the day it was finished where no
+// date was given; work finished before its due week counts in the week it was finished,
+// since a week still to come has no figure to add it to.
 const anchorOf = (line) => {
+  // The day the pieces were handed to the tailor, wherever that is known.
+  if (line.allocatedAt) return new Date(line.allocatedAt);
   const finished = new Date(line.readyAt);
   if (!line.dueDate) return finished;
   const due = new Date(`${line.dueDate}T12:00:00+01:00`);
   return finished < due ? finished : due;
+};
+
+// On Time when the work was marked ready on or before the day the tailor was given to finish
+// it, Delayed when after it; blank when there was no such day. Lagos days.
+const timingOf = (dueDate, readyAt) => {
+  if (!dueDate || !readyAt) return '';
+  return lagosDay(readyAt) <= String(dueDate).slice(0, 10) ? 'On Time' : 'Delayed';
 };
 
 const piecesOnSheet = (job, tailor) => linesOfJob(job, tailor).reduce((sum, line) => sum + line.pieces, 0);
@@ -179,6 +208,65 @@ const ensureReadyDates = async (db) => {
   }
 };
 
+// Work given to tailors before the handover day was kept has no day recorded against it.
+// The tailor was told when they were first given an order, so that notice is read once to
+// give each such tailor's pieces their day. Anything with no notice is left as it was and
+// placed by the earlier rule. Each sheet is looked at once.
+const ensureAllocationDates = async (db) => {
+  const { sequelize, OmsNotification } = db;
+  const [rows] = await sequelize.query(
+    `SELECT "invoiceNumber",
+            (SELECT COALESCE(jsonb_agg(jsonb_build_object('tailors', item->'tailors', 'tailorAssignments', item->'tailorAssignments', 'tailorAssignedAt', item->'tailorAssignedAt') ORDER BY position), '[]'::jsonb)
+               FROM jsonb_array_elements(CASE WHEN jsonb_typeof("payload"->'orderSheet'->'items') = 'array'
+                                              THEN "payload"->'orderSheet'->'items' ELSE '[]'::jsonb END) WITH ORDINALITY AS entry(item, position)) AS "items"
+       FROM "SentInvoices"
+      WHERE ("payload"->'orderSheet'->>'status') IN ('Assigned', 'In Progress', 'Ready', 'Ready for Collection', 'Completed')
+        AND ("payload"->'orderSheet'->>'allocationsStamped') IS NULL`
+  );
+  if (!rows.length) return;
+  const notices = await OmsNotification.findAll({
+    where: sequelize.literal(`"metadata"->>'event' = 'tailor_assigned'`),
+    attributes: ['createdAt', 'metadata'],
+    raw: true,
+  });
+  const firstTold = new Map();
+  for (const notice of notices) {
+    const key = `${notice.metadata?.invoiceNumber}|${notice.metadata?.tailorName}`;
+    const at = new Date(notice.createdAt).toISOString();
+    if (!firstTold.has(key) || at < firstTold.get(key)) firstTold.set(key, at);
+  }
+  for (const row of rows) {
+    const changes = [];
+    (Array.isArray(row.items) ? row.items : []).forEach((item, index) => {
+      if (Array.isArray(item.tailorAssignments) && item.tailorAssignments.length) {
+        let touched = false;
+        const stamped = item.tailorAssignments.map((line) => {
+          if ((Array.isArray(line.allocations) && line.allocations.length) || line.assignedAt) return line;
+          const at = firstTold.get(`${row.invoiceNumber}|${line.tailor}`);
+          if (!at) return line;
+          touched = true;
+          return { ...line, assignedAt: at, allocations: [{ at, pieces: asPieces(line.pieces) }] };
+        });
+        if (touched) changes.push({ path: `{orderSheet,items,${index},tailorAssignments}`, value: stamped });
+      } else if (Array.isArray(item.tailors) && item.tailors.length) {
+        const known = item.tailorAssignedAt || {};
+        const added = Object.fromEntries(item.tailors.filter((name) => !known[name] && firstTold.get(`${row.invoiceNumber}|${name}`)).map((name) => [name, firstTold.get(`${row.invoiceNumber}|${name}`)]));
+        if (Object.keys(added).length) changes.push({ path: `{orderSheet,items,${index},tailorAssignedAt}`, value: { ...known, ...added } });
+      }
+    });
+    for (const change of changes) {
+      await sequelize.query(
+        `UPDATE "SentInvoices" SET "payload" = jsonb_set("payload", :path::text[], :value::jsonb) WHERE "invoiceNumber" = :invoiceNumber`,
+        { replacements: { path: change.path, value: JSON.stringify(change.value), invoiceNumber: row.invoiceNumber } }
+      );
+    }
+    await sequelize.query(
+      `UPDATE "SentInvoices" SET "payload" = jsonb_set("payload", '{orderSheet,allocationsStamped}', 'true'::jsonb) WHERE "invoiceNumber" = :invoiceNumber`,
+      { replacements: { invoiceNumber: row.invoiceNumber } }
+    );
+  }
+};
+
 // Every finished job since a date, reduced to when it was finished, who was on it
 // and how many pieces each garment had. Read with the fields picked out in the database, so the style photographs
 // and receipts kept on an order are not pulled across to count it.
@@ -193,7 +281,7 @@ const finishedJobsSince = async (db) => {
             ("payload"->'orderSheet'->>'tailorDueDate') AS "sheetDue",
             (SELECT COALESCE(jsonb_agg(jsonb_build_object('pieces', item->'pieces', 'tailors', item->'tailors', 'tailorAssignments', item->'tailorAssignments',
                     'departments', item->'departments', 'departmentReady', item->'departmentReady', 'departmentReadyAt', item->'departmentReadyAt',
-                    'tailorReadyAt', item->'tailorReadyAt', 'tailorDueDates', item->'tailorDueDates', 'tailorDueDate', item->'tailorDueDate')), '[]'::jsonb)
+                    'tailorReadyAt', item->'tailorReadyAt', 'tailorDueDates', item->'tailorDueDates', 'tailorDueDate', item->'tailorDueDate', 'tailorAssignedAt', item->'tailorAssignedAt')), '[]'::jsonb)
                FROM jsonb_array_elements(CASE WHEN jsonb_typeof("payload"->'orderSheet'->'items') = 'array'
                                               THEN "payload"->'orderSheet'->'items' ELSE '[]'::jsonb END) AS item) AS "items"
        FROM "SentInvoices"
@@ -295,12 +383,15 @@ module.exports = {
   statusFor,
   targetForWeek,
   ensureReadyDates,
+  ensureAllocationDates,
   finishedJobsSince,
   jobsCompletedBy,
   completedIn,
   piecesOfItem,
   linesOfJob,
   lagosDay,
+  timingOf,
+  latestOf: latest,
   asTailor,
   weekFigures,
   reviewFlag,

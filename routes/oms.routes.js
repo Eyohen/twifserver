@@ -3954,7 +3954,9 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
   // Which garments an order has is the Owner's and Admin's to change, not the store's.
   const previousGarments = Array.isArray(previousOrderSheet.items) ? previousOrderSheet.items : [];
   const proposedGarments = Array.isArray(proposedOrderSheet.items) ? proposedOrderSheet.items : [];
-  if (req.staff?.role === 'store_manager' && previousGarments.length && proposedGarments.length !== previousGarments.length) {
+  // An older sheet with no item list is one garment. Anyone but an Owner or Admin who saves a
+  // different number of garments than the sheet has is refused, whatever their role.
+  if (!['owner', 'admin'].includes(req.staff?.role) && proposedGarments.length && proposedGarments.length !== Math.max(previousGarments.length, 1)) {
     return res.status(403).json({ success: false, message: 'Only an Owner or Admin can add garments to an order sheet or take them off.' });
   }
 
@@ -4854,12 +4856,39 @@ router.patch('/jobs/:invoiceNumber/assignments', requireRole('production_manager
         ...Object.fromEntries(['departmentReady', 'departmentReadyAt', 'departmentReadyBy'].filter((field) => current[field]).map((field) => [field, dropping(current[field], staleDepartments)])),
       };
     }
+    // The day Production gave each tailor their pieces decides which week's target they
+    // count in, so it is kept: for every batch of pieces, when it was handed over. More
+    // pieces handed to the same tailor later are a batch of their own, with their own day.
+    const allocatedNow = new Date().toISOString();
+    const stampedAssignments = assignments ? assignments.map((line) => {
+      const before = (current.tailorAssignments || []).find((entry) => entry.tailor === line.tailor && entry.department === line.department);
+      let batches = before
+        ? (Array.isArray(before.allocations) && before.allocations.length ? before.allocations.map((batch) => ({ ...batch })) : [{ at: before.assignedAt || '', pieces: Number(before.pieces) || 0 }])
+        : [];
+      let have = batches.reduce((sum, batch) => sum + (Number(batch.pieces) || 0), 0);
+      if (line.pieces > have) batches.push({ at: allocatedNow, pieces: line.pieces - have });
+      // Fewer pieces than before take back the most recently handed over first.
+      while (have > line.pieces && batches.length) {
+        const last = batches[batches.length - 1];
+        const cut = Math.min(Number(last.pieces) || 0, have - line.pieces);
+        last.pieces = (Number(last.pieces) || 0) - cut;
+        have -= cut;
+        if (last.pieces <= 0) batches.pop();
+      }
+      batches = batches.filter((batch) => (Number(batch.pieces) || 0) > 0);
+      return { ...line, allocations: batches, assignedAt: batches[0]?.at || allocatedNow };
+    }) : null;
+    // Names alone (an older form of the request): each tailor's day, kept once given.
+    const stampedNames = !assignments ? Object.fromEntries(names
+      .map((name) => [name, (current.tailorAssignedAt || {})[name] || ((current.tailors || []).includes(name) ? '' : allocatedNow)])
+      .filter(([, at]) => at)) : null;
     const { tailorAssignments: previousAssignments, ...itemWithoutAssignments } = items[index];
     items[index] = {
       ...(assignments ? items[index] : itemWithoutAssignments),
       tailors: names,
+      ...(stampedNames ? { tailorAssignedAt: stampedNames } : {}),
       ...(assignments ? {
-        tailorAssignments: assignments,
+        tailorAssignments: stampedAssignments,
         // Every tailor works to their own date now; the garment-wide and
         // per-department dates are no longer used for this item.
         tailorDueDate: '',
@@ -5168,7 +5197,7 @@ router.post('/jobs/:invoiceNumber/stop-production', requireRole('owner', 'admin'
 // Everything the previous job had gathered is cleared; who stopped it and why
 // stays in the production log.
 const PREVIOUS_JOB_ITEM_FIELDS = [
-  'tailor', 'tailors', 'tailorAssignments', 'tailorDueDate', 'tailorDueDates', 'scores',
+  'tailor', 'tailors', 'tailorAssignments', 'tailorAssignedAt', 'tailorDueDate', 'tailorDueDates', 'scores',
   'departmentReady', 'departmentReadyAt', 'departmentReadyBy', 'tailorReadyAt', 'tailorReadyBy',
 ];
 const PREVIOUS_JOB_SHEET_FIELDS = [
@@ -6772,6 +6801,19 @@ router.get('/tailor-targets/me/jobs', requireRole('tailor', 'owner', 'admin', 'p
         // older sheet's, made whole by whoever the sheet names.
         myPieces: tailorTargets.piecesOfItem(item, name) || Number(item.pieces) || 1,
         tailorReadyAt: item.tailorReadyAt?.[name] || undefined,
+        ...(() => {
+          // What this garment added to the week, when its pieces were handed to the tailor, and
+          // whether they were finished by the day they were given to finish them.
+          const mineHere = (row.lines || []).filter((entry) => entry.item === item);
+          const readyAt = tailorTargets.latestOf(mineHere.map((entry) => entry.readyAt));
+          const due = mineHere.map((entry) => entry.dueDate).filter(Boolean).sort()[0] || '';
+          return {
+            weekPieces: mineHere.reduce((sum, entry) => sum + entry.pieces, 0) || undefined,
+            allocatedAt: mineHere.map((entry) => entry.allocatedAt).filter(Boolean).sort()[0] || '',
+            readyAt: readyAt || '',
+            timing: tailorTargets.timingOf(due, readyAt),
+          };
+        })(),
       };
     };
     const lines = shown.length ? shown.map(shape) : [shape({ ...sheet, departments: sheet.departments, tailorDueDate: sheet.tailorDueDate })];
@@ -6784,7 +6826,8 @@ router.get('/tailor-targets/me/jobs', requireRole('tailor', 'owner', 'admin', 'p
       pieces: row.pieces,
       // When the tailor marked their own work ready, not when Production confirmed the order.
       completedAt: row.finishedAt || sheet.readyAt,
-      startedOn: sheet.createdAt || null,
+      // When the tailor was given this work; the order's own date takes no part in it.
+      allocatedAt: (row.lines || []).map((entry) => entry.allocatedAt).filter(Boolean).sort()[0] || null,
       dueDate: lines.map((line) => line.tailorDueDate).filter(Boolean).sort()[0] || sheet.tailorDueDate || '',
       productionNote: sheet.productionNote || '',
       items: lines,

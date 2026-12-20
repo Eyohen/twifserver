@@ -434,6 +434,12 @@ const startServer = async () => {
     await refreshStoreCache();
     await refreshDepartmentCache();
 
+    // Work given to tailors before the day it was handed over was recorded gets that day
+    // from the notice the tailor was sent. Done once in the background, so no request waits on it.
+    require('./utils/tailorTargets').ensureAllocationDates(db)
+      .then(() => console.log('Tailor allocation days checked'))
+      .catch((error) => console.error('Tailor allocation days could not be checked:', error?.message));
+
     app.listen(PORT, () => {
       console.log(`
 ========================================
