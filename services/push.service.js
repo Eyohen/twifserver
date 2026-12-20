@@ -35,12 +35,25 @@ const isPushEndpoint = (endpoint) => {
   }
 };
 
+// Where each role's pages live. Tapping a notification opens that role's Notifications
+// page with this one's id, and the page opens the order or invoice it refers to.
+const BASE_BY_ROLE = {
+  owner: 'owner', admin: 'admin', store_manager: 'store-manager', accounts: 'accounts',
+  production_manager: 'production-manager', inventory_manager: 'inventory-manager', tailor: 'tailor',
+};
+const urlFor = (notification) => {
+  const base = BASE_BY_ROLE[notification.recipientRole];
+  if (!base) return '/';
+  const id = String(notification.id || '');
+  return /^[0-9a-f-]{36}$/i.test(id) ? `/${base}/notifications?open=${id}` : `/${base}/notifications`;
+};
+
 // What the notification says on the lock screen, and where tapping it goes.
 const payloadFor = (notification) => ({
   title: notification.metadata?.title || 'twif',
   body: String(notification.message || '').slice(0, 240),
   tag: notification.id,
-  url: '/',
+  url: urlFor(notification),
 });
 
 // `visibleTo(notification, staff)` is the inbox's own rule for who sees what, so a
@@ -76,4 +89,4 @@ const pushNotifications = async (db, notifications, visibleTo, send = (subscript
   return { sent };
 };
 
-module.exports = { isPushEndpoint, publicKey, pushNotifications, payloadFor, configure };
+module.exports = { urlFor, isPushEndpoint, publicKey, pushNotifications, payloadFor, configure };
