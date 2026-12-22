@@ -5866,6 +5866,11 @@ router.get('/fabrics/:id/image', asyncHandler(async (req, res) => {
 // A stock adjustment waiting for approval keeps its movement under this key in `proposedChanges`;
 // it is never applied to the item itself.
 const ADJUSTMENT_KEY = '_adjustment';
+// An adjustment belongs to the Inventory Manager who sent it. One sent before this was recorded has no owner.
+const mayChangeAdjustment = (request, staff) => {
+  const owner = request.proposedChanges?.[ADJUSTMENT_KEY]?.requestedById;
+  return !owner || String(owner) === String(staff.id);
+};
 const cleanMovement = (value) => {
   const action = value?.action === 'deduct' ? 'deduct' : value?.action === 'add' ? 'add' : '';
   const amount = inventoryDecimal(Number(value?.amount));
@@ -5881,7 +5886,9 @@ const appliedChanges = (changes) => Object.fromEntries(Object.entries(changes ||
 router.post('/fabrics/:id/edit-requests', requireRole('inventory_manager'), asyncHandler(async (req, res) => {
   const fabric = await Fabric.findByPk(req.params.id);
   if (!fabric) return res.status(404).json({ success: false, message: 'Inventory item not found' });
-  const { proposedChanges = {}, reason, requestedBy = 'Inventory Manager', requestedByRole = 'inventory_manager' } = req.body;
+  const { proposedChanges = {}, reason, requestedByRole = 'inventory_manager' } = req.body;
+  // Who is asking is who is signed in, whatever the body says.
+  const requestedBy = req.staff?.displayName || 'Inventory Manager';
   if (requestedByRole !== 'inventory_manager') return res.status(403).json({ success: false, message: 'Only the Inventory Manager can submit inventory edit requests.' });
   if (!String(reason || '').trim()) return res.status(400).json({ success: false, message: 'A reason for the requested edit is required.' });
   const allowed = ['name', 'type', 'unit', 'supplier', 'quantity', 'stockByStore', 'lowStockThreshold'];
@@ -5908,8 +5915,24 @@ router.post('/fabrics/:id/edit-requests', requireRole('inventory_manager'), asyn
   // The stock movement itself (add or deduct, how much, where), kept beside the resulting figure so
   // it can be listed, edited and recalled as the movement it is.
   const movement = cleanMovement(req.body.adjustment);
-  if (movement) changes[ADJUSTMENT_KEY] = movement;
-  const request = await InventoryEditRequest.create({ fabricId: fabric.id, requestedBy, requestedByRole, proposedChanges: changes, reason: String(reason).trim() });
+  let reasonText = String(reason).trim();
+  if (movement) {
+    // The figures are the server's own working of the movement on the stock as it is now; what the
+    // client worked out is not used, so what is listed, reviewed and applied cannot disagree.
+    if (!new Set([...storeKeys(), 'storage']).has(movement.store)) return res.status(400).json({ success: false, message: 'Choose a store or Storage for this adjustment.' });
+    const balances = { ...(fabric.stockByStore || {}) };
+    const before = Number(balances[movement.store] || 0);
+    const after = inventoryDecimal(movement.action === 'add' ? before + movement.amount : before - movement.amount);
+    if (after < 0) return res.status(400).json({ success: false, message: `Only ${before} ${fabric.unit} in stock at ${storeNameOf(movement.store)}, so ${movement.amount} cannot be deducted.` });
+    balances[movement.store] = after;
+    changes.stockByStore = balances;
+    changes.quantity = inventoryDecimal(Object.values(balances).reduce((sum, value) => sum + Number(value || 0), 0));
+    movement.note = movement.note || reasonText;
+    movement.requestedById = req.staff.id;
+    reasonText = movementReason(movement, fabric.unit);
+    changes[ADJUSTMENT_KEY] = movement;
+  }
+  const request = await InventoryEditRequest.create({ fabricId: fabric.id, requestedBy, requestedByRole, proposedChanges: changes, reason: reasonText });
   // Owner/Admin approve this, not Accounts — the request isn't a financial
   // record yet, just a proposal, so it doesn't concern Accounts until (if)
   // it's actually approved and changes the books.
@@ -5919,7 +5942,9 @@ router.post('/fabrics/:id/edit-requests', requireRole('inventory_manager'), asyn
 
 router.get('/inventory-edit-requests', asyncHandler(async (req, res) => {
   const where = req.query.status ? { status: req.query.status } : {};
-  const requests = await InventoryEditRequest.findAll({ where, order: [['createdAt', 'DESC']] });
+  let requests = await InventoryEditRequest.findAll({ where, order: [['createdAt', 'DESC']] });
+  // An Inventory Manager is shown the adjustments they sent, not another's.
+  if (req.staff?.role === 'inventory_manager') requests = requests.filter((request) => mayChangeAdjustment(request, req.staff));
   // The queue shows each item's name and what is asked to change. A fabric's own record
   // carries its photo, and a request can carry a new one: sent for hundreds of requests
   // those made this page take far longer to load than the figures on it needed.
@@ -5956,6 +5981,7 @@ router.patch('/inventory-edit-requests/:id', requireRole('inventory_manager'), a
   await db.sequelize.transaction(async (transaction) => {
     const { request, error } = await pendingRequestFor(req.params.id, transaction);
     if (error) { failure = error; return; }
+    if (!mayChangeAdjustment(request, req.staff)) { failure = { status: 403, message: 'Only the Inventory Manager who sent this adjustment can change it.' }; return; }
     if (!request.proposedChanges?.[ADJUSTMENT_KEY]) { failure = { status: 409, message: 'This request is not a stock adjustment, so it cannot be edited here. Recall it and submit a new one.' }; return; }
     const fabric = await Fabric.findByPk(request.fabricId, { transaction });
     if (!fabric) { failure = { status: 404, message: 'Inventory item not found.' }; return; }
@@ -5968,7 +5994,7 @@ router.patch('/inventory-edit-requests/:id', requireRole('inventory_manager'), a
       ...appliedChanges(request.proposedChanges),
       stockByStore: balances,
       quantity: inventoryDecimal(Object.values(balances).reduce((sum, value) => sum + Number(value || 0), 0)),
-      [ADJUSTMENT_KEY]: movement,
+      [ADJUSTMENT_KEY]: { ...movement, ...(request.proposedChanges[ADJUSTMENT_KEY].requestedById ? { requestedById: request.proposedChanges[ADJUSTMENT_KEY].requestedById } : {}) },
     };
     updated = await request.update({ proposedChanges: changes, reason: movementReason(movement, fabric.unit) }, { transaction });
     fabricName = fabric.name;
@@ -5985,6 +6011,7 @@ router.post('/inventory-edit-requests/:id/recall', requireRole('inventory_manage
   await db.sequelize.transaction(async (transaction) => {
     const { request, error } = await pendingRequestFor(req.params.id, transaction);
     if (error) { failure = error; return; }
+    if (!mayChangeAdjustment(request, req.staff)) { failure = { status: 403, message: 'Only the Inventory Manager who sent this adjustment can recall it.' }; return; }
     const fabric = await Fabric.findByPk(request.fabricId, { transaction });
     fabricName = fabric?.name || 'an inventory item';
     recalled = await request.update({ status: 'Recalled', reviewedBy: req.staff.displayName, reviewedAt: new Date(), reviewNote: 'Recalled by the Inventory Manager' }, { transaction });
@@ -5995,7 +6022,7 @@ router.post('/inventory-edit-requests/:id/recall', requireRole('inventory_manage
 }));
 
 router.patch('/inventory-edit-requests/:id/review', requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
-  const { decision, reviewNote = '' } = req.body;
+  const { decision, reviewNote = '', updatedAt: seenVersion } = req.body;
   const owner = req.staff;
   if (!['Approved', 'Rejected'].includes(decision)) return res.status(400).json({ success: false, message: 'Decision must be Approved or Rejected.' });
   let request;
@@ -6007,6 +6034,11 @@ router.patch('/inventory-edit-requests/:id/review', requireRole('owner', 'admin'
     if (!request) { failure = { status: 404, message: 'Inventory edit request not found.' }; return; }
     if (request.status === 'Recalled') { failure = { status: 409, message: 'The Inventory Manager recalled this request, so there is nothing to decide.' }; return; }
     if (request.status !== 'Pending Owner Approval') { failure = { status: 409, message: 'This request has already been reviewed.' }; return; }
+    // The decision is on the request as it was seen. If it was changed since, it has to be looked at again.
+    if (seenVersion && new Date(seenVersion).getTime() !== new Date(request.updatedAt).getTime()) {
+      failure = { status: 409, message: 'This request was changed after you opened it. Reload the list and review the updated request.' };
+      return;
+    }
     fabric = await Fabric.findByPk(request.fabricId, { transaction, lock: transaction.LOCK.UPDATE });
     if (!fabric) { failure = { status: 404, message: 'Inventory item not found.' }; return; }
     if (decision === 'Approved') {
