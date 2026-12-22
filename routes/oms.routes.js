@@ -5066,6 +5066,27 @@ router.patch('/jobs/:invoiceNumber/scores', requireRole('production_manager', 'o
     if (!(items[index].tailors || []).includes(tailor)) {
       return res.status(400).json({ success: false, message: `${tailor} did not work on item ${index + 1}` });
     }
+    // A tailor holding the garment in several departments is scored in each of
+    // them on its own; a score for one never stands for another.
+    const department = String(entry.department || '').trim();
+    if (department) {
+      const held = [...new Set((Array.isArray(items[index].tailorAssignments) ? items[index].tailorAssignments : [])
+        .filter((line) => line.tailor === tailor).map((line) => line.department))];
+      if (!held.includes(department)) {
+        return res.status(400).json({ success: false, message: `${tailor} did not work in that department on item ${index + 1}` });
+      }
+      items[index] = {
+        ...items[index],
+        departmentScores: {
+          ...(items[index].departmentScores || {}),
+          [department]: {
+            ...((items[index].departmentScores || {})[department] || {}),
+            [tailor]: { score, by: req.staff.displayName, at: new Date().toISOString() },
+          },
+        },
+      };
+      continue;
+    }
     items[index] = {
       ...items[index],
       scores: {
@@ -5253,7 +5274,7 @@ router.post('/jobs/:invoiceNumber/stop-production', requireRole('owner', 'admin'
 // Everything the previous job had gathered is cleared; who stopped it and why
 // stays in the production log.
 const PREVIOUS_JOB_ITEM_FIELDS = [
-  'tailor', 'tailors', 'tailorAssignments', 'tailorAssignedAt', 'tailorDueDate', 'tailorDueDates', 'scores',
+  'tailor', 'tailors', 'tailorAssignments', 'tailorAssignedAt', 'tailorDueDate', 'tailorDueDates', 'scores', 'departmentScores',
   'departmentReady', 'departmentReadyAt', 'departmentReadyBy', 'tailorReadyAt', 'tailorReadyBy',
 ];
 const PREVIOUS_JOB_SHEET_FIELDS = [
