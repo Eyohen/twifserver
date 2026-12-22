@@ -35,6 +35,18 @@ const isPushEndpoint = (endpoint) => {
   }
 };
 
+// How urgent a notification is for each role, as agreed: it rides on every notification and
+// decides how the phone treats a push. The Owner is not in the agreed list; it is ranked with the Admin.
+const PRIORITY_BY_ROLE = {
+  owner: 'Very High', admin: 'Very High', production_manager: 'Very High',
+  store_manager: 'High', inventory_manager: 'High',
+  accounts: 'Medium-High', tailor: 'Medium',
+};
+const priorityOf = (role) => PRIORITY_BY_ROLE[role] || 'Medium';
+// The push service's own scale tops out at "high": the two highest levels ask for it, the rest
+// are delivered normally (never "low", which lets a phone hold a message back for hours).
+const urgencyOf = (priority) => (['Very High', 'High'].includes(priority) ? 'high' : 'normal');
+
 // Where each role's pages live. Tapping a notification opens that role's Notifications
 // page with this one's id, and the page opens the order or invoice it refers to.
 const BASE_BY_ROLE = {
@@ -54,11 +66,14 @@ const payloadFor = (notification) => ({
   body: String(notification.message || '').slice(0, 240),
   tag: notification.id,
   url: urlFor(notification),
+  priority: notification.metadata?.priority || priorityOf(notification.recipientRole),
+  // Very High stays on the screen until it is dealt with, rather than fading after a few seconds.
+  requireInteraction: (notification.metadata?.priority || priorityOf(notification.recipientRole)) === 'Very High',
 });
 
 // `visibleTo(notification, staff)` is the inbox's own rule for who sees what, so a
 // push never shows someone a notice their inbox would hide. `send` is replaceable for tests.
-const pushNotifications = async (db, notifications, visibleTo, send = (subscription, body) => webpush.sendNotification(subscription, body, { TTL: 60 * 60 * 12, urgency: 'normal' }), { onlyStaffId = null } = {}) => {
+const pushNotifications = async (db, notifications, visibleTo, send = (subscription, body, options = {}) => webpush.sendNotification(subscription, body, { TTL: 60 * 60 * 12, urgency: options.urgency || 'normal' }), { onlyStaffId = null } = {}) => {
   if (!notifications.length || !configure()) return { sent: 0 };
   const { PushSubscription, StaffUser } = db;
   const roles = [...new Set(notifications.map((item) => item.recipientRole))];
@@ -69,7 +84,9 @@ const pushNotifications = async (db, notifications, visibleTo, send = (subscript
   const staff = new Map((await StaffUser.findAll({ where: { id: [...new Set(subscriptions.map((sub) => sub.staffId))], status: 'active' } })).map((member) => [member.id, member]));
   let sent = 0;
   for (const notification of notifications) {
-    const body = JSON.stringify(payloadFor(notification));
+    const payload = payloadFor(notification);
+    const body = JSON.stringify(payload);
+    const urgency = urgencyOf(payload.priority);
     const mine = subscriptions.filter((sub) => sub.role === notification.recipientRole && staff.has(sub.staffId));
     const canSee = new Map();
     for (const sub of mine) {
@@ -77,7 +94,7 @@ const pushNotifications = async (db, notifications, visibleTo, send = (subscript
     }
     await Promise.all(mine.filter((sub) => canSee.get(sub.staffId)).map(async (sub) => {
       try {
-        await send({ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } }, body);
+        await send({ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } }, body, { urgency });
         sent += 1;
       } catch (error) {
         // The browser says this one is gone for good: stop sending to it.
@@ -89,4 +106,4 @@ const pushNotifications = async (db, notifications, visibleTo, send = (subscript
   return { sent };
 };
 
-module.exports = { urlFor, isPushEndpoint, publicKey, pushNotifications, payloadFor, configure };
+module.exports = { PRIORITY_BY_ROLE, priorityOf, urgencyOf, urlFor, isPushEndpoint, publicKey, pushNotifications, payloadFor, configure };

@@ -50,6 +50,9 @@ const CHANNEL_BY_EVENT = {
   payment_review: 'Payments',
   payment_clarified: 'Payments',
   low_stock: 'Inventory',
+  stock_out: 'Inventory',
+  fabric_confirmed: 'Inventory',
+  due_date_changed: 'Orders',
   staff_account_created: 'System',
   staff_account_status: 'System',
   staff_account_changed: 'System',
@@ -86,6 +89,9 @@ const TITLE_BY_EVENT = {
   payment_review: 'Accounts reviewed a payment',
   payment_clarified: 'Payment clarification sent',
   low_stock: 'Low stock threshold reached',
+  stock_out: 'Out of stock',
+  fabric_confirmed: 'Fabric confirmed',
+  due_date_changed: 'Due date changed',
   staff_account_created: 'Staff account created',
   staff_account_status: 'Staff account status changed',
   staff_account_changed: 'Staff account changed',
@@ -101,7 +107,7 @@ const notifyRoles = async (roles, message, metadata = {}) => {
       recipientRole,
       channel: CHANNEL_BY_EVENT[metadata.event] || 'System',
       message,
-      metadata: { title: TITLE_BY_EVENT[metadata.event] || 'Notification', ...metadata },
+      metadata: { title: TITLE_BY_EVENT[metadata.event] || 'Notification', priority: pushService.priorityOf(recipientRole), ...metadata },
     }))
   );
   // Also sent to phones and browsers, after the request's own work is done.
@@ -2298,7 +2304,9 @@ const invoiceForStaff = (invoice, staff) => {
     items: keptIndexes.map(({ index }) => formatted.items[index]).filter(Boolean),
     orderSheet: {
       ...formatted.orderSheet,
-      items: keptIndexes.map(({ item }) => item),
+      // Each garment keeps the place it has on the whole order: the pictures are asked for by that
+      // place, and without it the tailor's second garment would be shown the order's second picture.
+      items: keptIndexes.map(({ item, index }) => ({ ...item, orderPosition: index })),
     },
   };
 };
@@ -3258,7 +3266,7 @@ router.patch('/invoices/:invoiceNumber/payment', requireRole('accounts', 'owner'
   // Accounts are told as well, because the payment is waiting in their review
   // queue; the notification and the queue should always say the same thing.
   await notifyRoles(
-    ['store_manager', 'owner', 'accounts'],
+    ['store_manager', 'owner', 'admin', 'accounts'],
     `${req.staff.displayName} recorded ${naira(amount)} against ${invoice.invoiceNumber}.`,
     { invoiceNumber: invoice.invoiceNumber, event: 'payment_recorded', paymentId },
   );
@@ -4104,6 +4112,32 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
     orderStatus: customerTrackingStatus(nextOrderSheet.status || invoice.orderStatus),
   });
 
+  // The people who work to a date, and who answer to the customer for it, are told when it moves.
+  const dayOf = (value) => String(value || '').slice(0, 10);
+  const deliveryDays = (sheet) => [dayOf(sheet.delivery), ...(Array.isArray(sheet.items) ? sheet.items.map((item) => dayOf(item.delivery)) : [])];
+  const beforeDays = deliveryDays(previousOrderSheet);
+  const afterDays = deliveryDays(nextOrderSheet);
+  const dueMoved = beforeDays.length === afterDays.length && afterDays.some((day, position) => day && beforeDays[position] && day !== beforeDays[position]);
+  if (dueMoved) {
+    const newDay = afterDays.find((day, position) => day && day !== beforeDays[position]);
+    const oldDay = beforeDays[afterDays.indexOf(newDay)];
+    const whoWorks = [...new Set((Array.isArray(nextOrderSheet.items) ? nextOrderSheet.items.flatMap((item) => item.tailors || []) : []).concat(nextOrderSheet.tailor && nextOrderSheet.tailor !== 'Unassigned' ? [nextOrderSheet.tailor] : []))];
+    const message = `${req.staff.displayName} changed the due date on ${invoice.customerName}'s order (${invoice.invoiceNumber}) from ${oldDay} to ${newDay}.`;
+    await notifyRoles(['owner', 'admin', 'production_manager', 'store_manager'], message, { invoiceNumber: invoice.invoiceNumber, event: 'due_date_changed' });
+    if (whoWorks.length) {
+      const workers = await StaffUser.findAll({ where: { displayName: { [Op.in]: whoWorks }, role: 'tailor', status: 'active' }, attributes: ['id', 'displayName'] });
+      for (const tailor of workers) {
+        await notifyRoles(['tailor'], message, { invoiceNumber: invoice.invoiceNumber, tailorId: tailor.id, tailorName: tailor.displayName, event: 'due_date_changed' });
+      }
+    }
+  }
+
+  if (nextOrderSheet.fabricConfirmed && !previousOrderSheet.fabricConfirmed) {
+    await notifyRoles(['owner', 'admin', 'production_manager', 'inventory_manager'],
+      `${req.staff.displayName} confirmed the fabric on ${invoice.customerName}'s order (${invoice.invoiceNumber}).`,
+      { invoiceNumber: invoice.invoiceNumber, event: 'fabric_confirmed' });
+  }
+
   if (nextOrderSheet.tailor && nextOrderSheet.tailor !== 'Unassigned' && nextOrderSheet.tailor !== previousOrderSheet.tailor) {
     const assignedTailor = await StaffUser.findOne({
       where: { displayName: nextOrderSheet.tailor, role: 'tailor', status: 'active' },
@@ -4757,6 +4791,8 @@ router.patch('/jobs/:invoiceNumber/assignments', requireRole('production_manager
     }
   }
 
+  // A tailor whose date for work they already had is moved is told, apart from being newly assigned.
+  const dueChanges = [];
   for (const entry of requested) {
     const index = Number(entry.index);
     if (!Number.isInteger(index) || index < 0 || index >= items.length) {
@@ -4862,6 +4898,7 @@ router.patch('/jobs/:invoiceNumber/assignments', requireRole('production_manager
     const allocatedNow = new Date().toISOString();
     const stampedAssignments = assignments ? assignments.map((line) => {
       const before = (current.tailorAssignments || []).find((entry) => entry.tailor === line.tailor && entry.department === line.department);
+      if (before && line.dueDate && before.dueDate !== line.dueDate) dueChanges.push({ tailor: line.tailor, item: items[index].item || `item ${index + 1}`, from: before.dueDate || '', to: line.dueDate });
       let batches = before
         ? (Array.isArray(before.allocations) && before.allocations.length ? before.allocations.map((batch) => ({ ...batch })) : [{ at: before.assignedAt || '', pieces: Number(before.pieces) || 0 }])
         : [];
@@ -4974,6 +5011,23 @@ router.patch('/jobs/:invoiceNumber/assignments', requireRole('production_manager
         tailorName: name,
         event: 'tailor_assigned',
       });
+  }
+
+  const movedTailors = [...new Set(dueChanges.map((change) => change.tailor))].filter((name) => !newlyAssigned.includes(name));
+  if (movedTailors.length) {
+    const movedStaff = await StaffUser.findAll({ where: { displayName: { [Op.in]: movedTailors }, role: 'tailor', status: 'active' }, attributes: ['id', 'displayName'] });
+    const movedIds = new Map(movedStaff.map((tailor) => [tailor.displayName, tailor.id]));
+    for (const name of movedTailors) {
+      const mine = dueChanges.filter((change) => change.tailor === name);
+      await notifyRoles(['tailor'],
+        `Your due date changed on ${invoice.customerName}'s order (${invoice.invoiceNumber}): ${mine.map((change) => `${change.item} is now due ${change.to}`).join(', ')}.`,
+        { invoiceNumber: invoice.invoiceNumber, tailorId: movedIds.get(name), tailorName: name, event: 'due_date_changed' });
+    }
+  }
+  if (dueChanges.length) {
+    await notifyRoles(['owner', 'admin', 'production_manager', 'store_manager'],
+      `${req.staff.displayName} changed a tailor's due date on ${invoice.customerName}'s order (${invoice.invoiceNumber}): ${dueChanges.map((change) => `${change.tailor} · ${change.item} → ${change.to}`).join(', ')}.`,
+      { invoiceNumber: invoice.invoiceNumber, event: 'due_date_changed' });
   }
 
   res.json({ success: true, data: { orderSheet: nextSheet } });
@@ -6137,10 +6191,14 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
   });
 
   for (const entry of allocationResult.low) {
+    // Nothing left is its own, louder notice; Inventory and Production plan around it.
+    const out = Number(entry.remaining) <= 0;
     await notifyRoles(
-      ['owner', 'admin'],
-      `${entry.fabric.name} is at or below its low-stock threshold (${entry.remaining} ${entry.fabric.unit} remaining).`,
-      { fabricId: entry.fabric.id, event: 'low_stock' }
+      out ? ['owner', 'admin', 'inventory_manager', 'production_manager'] : ['owner', 'admin', 'inventory_manager'],
+      out
+        ? `${entry.fabric.name} is out of stock.`
+        : `${entry.fabric.name} is at or below its low-stock threshold (${entry.remaining} ${entry.fabric.unit} remaining).`,
+      { fabricId: entry.fabric.id, event: out ? 'stock_out' : 'low_stock' }
     );
   }
 
