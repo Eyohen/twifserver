@@ -91,17 +91,13 @@ const latest = (list) => list.filter(Boolean).sort().pop() || '';
 const earliest = (list) => list.filter(Boolean).sort()[0] || '';
 
 // How many pieces of one garment a tailor made. Where the pieces were shared out,
-// it is their own share: added up within a department, but not across them, since
-// a suit's jacket and trouser work are on the same pieces. A garment that names
+// it is their own share: every piece given to them, added up across all the
+// departments (3 pieces in each of two departments is 6). A garment that names
 // tailors without shares (an older sheet) gives each of them all of its pieces.
 const piecesOfItem = (item, tailorName) => {
   const shares = Array.isArray(item?.tailorAssignments) ? item.tailorAssignments : [];
   if (shares.length) {
-    const byDepartment = new Map();
-    shares.filter((line) => line.tailor === tailorName).forEach((line) => {
-      byDepartment.set(line.department, (byDepartment.get(line.department) || 0) + asPieces(line.pieces));
-    });
-    return byDepartment.size ? Math.max(...byDepartment.values()) : 0;
+    return shares.filter((line) => line.tailor === tailorName).reduce((sum, line) => sum + asPieces(line.pieces), 0);
   }
   return Array.isArray(item?.tailors) && item.tailors.includes(tailorName) ? asPieces(item.pieces) : 0;
 };
@@ -132,12 +128,10 @@ const linesOfJob = (job, tailor) => {
         || latest(own.filter((line) => item.departmentReady?.[line.department]).map((line) => item.departmentReadyAt?.[line.department]));
       const total = piecesOfItem(item, name);
       const due = earliest(own.map((line) => line.dueDate));
-      // The batches handed over, from the department they have most pieces in (a suit's
-      // jacket and trouser work are on the same pieces, so one department's batches are the pieces').
-      const main = own.reduce((best, line) => (asPieces(line.pieces) > asPieces(best.pieces) ? line : best), own[0]);
-      let batches = Array.isArray(main.allocations) && main.allocations.length
-        ? main.allocations.map((batch) => ({ at: batch.at || '', pieces: Number(batch.pieces) || 0 })).filter((batch) => batch.pieces > 0)
-        : [{ at: main.assignedAt || '', pieces: total }];
+      // The batches handed over, from every department they hold the garment in.
+      let batches = own.flatMap((line) => (Array.isArray(line.allocations) && line.allocations.length
+        ? line.allocations.map((batch) => ({ at: batch.at || '', pieces: Number(batch.pieces) || 0 })).filter((batch) => batch.pieces > 0)
+        : [{ at: line.assignedAt || '', pieces: asPieces(line.pieces) }]));
       const given = batches.reduce((sum, batch) => sum + batch.pieces, 0);
       // Should the batches not add up to the pieces, the last one takes the difference.
       if (given !== total) {
