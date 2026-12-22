@@ -94,12 +94,15 @@ const earliest = (list) => list.filter(Boolean).sort()[0] || '';
 // it is their own share: every piece given to them, added up across all the
 // departments (3 pieces in each of two departments is 6). A garment that names
 // tailors without shares (an older sheet) gives each of them all of its pieces.
-const piecesOfItem = (item, tailorName) => {
+const piecesOfItem = (item, tailorName, tailorDepartments = []) => {
   const shares = Array.isArray(item?.tailorAssignments) ? item.tailorAssignments : [];
   if (shares.length) {
     return shares.filter((line) => line.tailor === tailorName).reduce((sum, line) => sum + asPieces(line.pieces), 0);
   }
-  return Array.isArray(item?.tailors) && item.tailors.includes(tailorName) ? asPieces(item.pieces) : 0;
+  if (!(Array.isArray(item?.tailors) && item.tailors.includes(tailorName))) return 0;
+  // An older garment that only names its tailor: all its pieces in each department of it they work in.
+  const held = (Array.isArray(item?.departments) ? item.departments : []).filter((department) => tailorDepartments.includes(department)).length;
+  return asPieces(item.pieces) * Math.max(1, held);
 };
 
 const isNamed = (item) => (Array.isArray(item?.tailors) && item.tailors.length > 0)
@@ -144,7 +147,7 @@ const linesOfJob = (job, tailor) => {
     if (!(Array.isArray(item?.tailors) && item.tailors.includes(name))) continue;
     const theirs = itemDepartments.filter((department) => mine.includes(department));
     const done = theirs.length && theirs.every((department) => item.departmentReady?.[department]);
-    add(asPieces(item.pieces),
+    add(asPieces(item.pieces) * Math.max(1, theirs.length),
       earliest(theirs.map((department) => item.tailorDueDates?.[department] || item.tailorDueDate)) || item.tailorDueDate || '',
       done ? latest(theirs.map((department) => item.departmentReadyAt?.[department])) : '', item,
       item.tailorAssignedAt?.[name] || '');

@@ -6967,7 +6967,7 @@ router.get('/tailor-targets/me/jobs', requireRole('tailor', 'owner', 'admin', 'p
     const items = Array.isArray(row.items) ? row.items : [];
     // A garment is theirs when they are named on it; a sheet that names them
     // only as a whole (an older one) shows the garments that name no one.
-    const named = items.filter((item) => tailorTargets.piecesOfItem(item, name) > 0);
+    const named = items.filter((item) => tailorTargets.piecesOfItem(item, name, mine) > 0);
     const shown = named.length ? named : items.filter((item) => !item.tailors?.length && !item.tailorAssignments?.length);
     const fabricNames = (list) => (Array.isArray(list) ? list : []).map((entry) => (entry?.clientSupplied ? (entry.privateSupplied ? 'Private supplied' : 'Client supplied') : entry?.name)).filter(Boolean);
     const shape = (item) => {
@@ -6994,7 +6994,7 @@ router.get('/tailor-targets/me/jobs', requireRole('tailor', 'owner', 'admin', 'p
           || worked.map((department) => item.tailorDueDates?.[department] || item.tailorDueDate || '').filter(Boolean).sort()[0] || item.tailorDueDate || '',
         // Their own share of those pieces. A garment that names no one is an
         // older sheet's, made whole by whoever the sheet names.
-        myPieces: tailorTargets.piecesOfItem(item, name) || Number(item.pieces) || 1,
+        myPieces: tailorTargets.piecesOfItem(item, name, mine) || Number(item.pieces) || 1,
         tailorReadyAt: item.tailorReadyAt?.[name] || undefined,
         ...(() => {
           // What this garment added to the week, when its pieces were handed to the tailor, and
