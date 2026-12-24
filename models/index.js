@@ -17,6 +17,7 @@ const activeModelFiles = [
   'omsNotification.js',
   'pushSubscription.js',
   'inventoryAllocation.js',
+  'stockMovement.js',
   'inventoryEditRequest.js',
   'jobComment.js',
   'tailorWeeklyRecord.js',

@@ -1757,10 +1757,92 @@ router.get('/customers/duplicates', requireRole('owner', 'admin'), asyncHandler(
     .filter(([, rows]) => rows.length > 1)
     .map(([email, rows]) => ({ email, customers: rows.map(summarise) }));
 
+  // The same number written differently (0803…, +234803…, 234803…) is one number,
+  // so profiles holding it are likely the same person. They are offered for merging,
+  // never merged on their own.
+  const byPhone = new Map();
+  for (const customer of customers) {
+    if (customer.category === 'Archived') continue;
+    const key = phoneKey(customer.phone);
+    if (key) byPhone.set(key, [...(byPhone.get(key) || []), customer]);
+  }
+  const phoneDuplicates = [...byPhone.entries()]
+    .filter(([, rows]) => rows.length > 1)
+    .map(([phone, rows]) => ({
+      phone,
+      customers: rows.map((customer) => ({ ...summarise(customer), shopifyLinked: Boolean(customer.shopifyCustomerId), storeCreditBalance: Number(customer.storeCreditBalance) || 0 })),
+    }));
+
   res.json({
     success: true,
-    data: { duplicates, missingEmail: missingEmail.map(summarise) },
+    data: { duplicates, phoneDuplicates, missingEmail: missingEmail.map(summarise) },
   });
+}));
+
+// Two profiles of one person become one. The one kept takes over everything the other
+// held: its invoices, Shopify orders, store credit, measurements and any Shopify link;
+// anything the kept profile already has is left as it is. The other is archived, not
+// deleted, and notes who it was merged into. Only profiles whose phone numbers are the
+// same number (in any of its written forms) can be merged, so two different people are
+// never joined by a slip.
+router.post('/customers/merge', requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+  const keepId = String(req.body?.keepId || '');
+  const mergeId = String(req.body?.mergeId || '');
+  if (!keepId || !mergeId) return res.status(400).json({ success: false, message: 'Say which profile to keep and which to merge into it.' });
+  if (keepId === mergeId) return res.status(400).json({ success: false, message: 'A profile cannot be merged into itself.' });
+
+  const result = await db.sequelize.transaction(async (transaction) => {
+    const keep = await Customer.findByPk(keepId, { transaction, lock: transaction.LOCK.UPDATE });
+    const gone = await Customer.findByPk(mergeId, { transaction, lock: transaction.LOCK.UPDATE });
+    if (!keep || !gone) return { status: 404, message: 'Customer not found' };
+    if (keep.category === 'Archived' || gone.category === 'Archived') return { status: 409, message: 'An archived profile cannot be merged.' };
+    if (!samePhone(keep.phone, gone.phone)) {
+      return { status: 409, message: 'These two profiles do not have the same phone number, so they are not merged.' };
+    }
+
+    const movedInvoices = await Invoice.update({ customerId: keep.id }, { where: { customerId: gone.id }, transaction });
+    const goneEmail = normalisedEmail(gone.email);
+    const sentMoved = await SentInvoice.update({ customerId: keep.id }, {
+      where: {
+        [Op.or]: [
+          { customerId: gone.id },
+          ...(goneEmail ? [{ customerId: null, [Op.and]: [db.sequelize.where(db.sequelize.fn('lower', db.sequelize.col('customerEmail')), goneEmail)] }] : []),
+        ],
+      },
+      transaction,
+    });
+    const shopifyMoved = await ShopifyOrder.update({ customerId: keep.id }, { where: { customerId: gone.id }, transaction });
+
+    // The kept profile's own details stand; blanks are filled from the other.
+    const fill = {};
+    if (!keep.email && gone.email) fill.email = gone.email;
+    const goneShopify = gone.shopifyCustomerId;
+    if (!keep.shopifyCustomerId && goneShopify) fill.shopifyCustomerId = goneShopify;
+    const credit = (Number(keep.storeCreditBalance) || 0) + (Number(gone.storeCreditBalance) || 0);
+    const keptMeasurements = keep.measurements || {};
+    const goneMeasurements = gone.measurements || {};
+    const mergedMeasurements = { ...goneMeasurements, ...keptMeasurements, profile: { ...(goneMeasurements.profile || {}), ...(keptMeasurements.profile || {}) } };
+
+    // The other profile gives up what must be unique before the kept one takes it.
+    await gone.update({
+      category: 'Archived',
+      shopifyCustomerId: null,
+      storeCreditBalance: 0,
+      measurements: { ...goneMeasurements, profile: { ...(goneMeasurements.profile || {}), status: 'Archived', mergedInto: keep.id, mergedAt: new Date().toISOString(), mergedBy: req.staff?.displayName || '' } },
+    }, { transaction });
+    await keep.update({ ...fill, storeCreditBalance: credit, measurements: mergedMeasurements }, { transaction });
+
+    return {
+      status: 200,
+      keep,
+      gone,
+      moved: { invoices: movedInvoices[0] || 0, sentInvoices: sentMoved[0] || 0, shopifyOrders: shopifyMoved[0] || 0 },
+    };
+  });
+
+  if (result.status !== 200) return res.status(result.status).json({ success: false, message: result.message });
+  await notifyRoles(['owner', 'admin'], `${result.gone.fullName}'s profile was merged into ${result.keep.fullName}'s.`, { event: 'customer_merged', customerId: result.keep.id });
+  res.json({ success: true, data: { customer: result.keep, mergedFrom: result.gone.id, moved: result.moved } });
 }));
 
 router.post('/customers', asyncHandler(async (req, res) => {
@@ -2408,14 +2490,21 @@ router.get('/invoices/sent', asyncHandler(async (req, res) => {
   // all given the same complete set, so they see the same jobs and the same
   // counts whatever order those invoices are ranked in elsewhere.
   const wantsProductionJobs = String(req.query.production || '') === 'true'
-    && ['owner', 'admin', 'production_manager', 'inventory_manager'].includes(req.staff?.role);
+    && ['owner', 'admin', 'production_manager', 'inventory_manager', 'tailor'].includes(req.staff?.role);
   if (wantsProductionJobs) {
+    // A tailor is given every job their name is on, however old, and no one else's:
+    // the latest hundred invoices of the whole business left their older finished
+    // work off their pages.
+    const theirsOnly = req.staff?.role === 'tailor'
+      ? [db.sequelize.literal(`strpos(("SentInvoice"."payload"->'orderSheet')::text, ${db.sequelize.escape(JSON.stringify(String(req.staff.displayName || '')))}) > 0`)]
+      : [];
     rows = await SentInvoice.findAll({
       where: {
         ...where,
         [Op.and]: [
           ...where[Op.and],
           db.sequelize.literal(`("SentInvoice"."payload"->'orderSheet'->>'status') IS NOT NULL`),
+          ...theirsOnly,
         ],
       },
       attributes: LIST_ATTRIBUTES,
@@ -3487,6 +3576,9 @@ router.post('/tracking/order-sheet', asyncHandler(async (req, res) => {
       updatedAt: new Date().toISOString(),
     },
   };
+  // Held at once if the fabric it asks for is not in stock.
+  const heldSheet = await withFabricHold(nextPayload.orderSheet);
+  if (heldSheet.fabricHold) nextPayload.orderSheet.fabricHold = heldSheet.fabricHold; else delete nextPayload.orderSheet.fabricHold;
 
   await invoice.update({
     payload: nextPayload,
@@ -3652,6 +3744,77 @@ const mayEditInvoice = (staff, invoice) => {
 // under way. Ready/collection is the completed boundary; only then is the job
 // frozen. Fabric already deducted from inventory remains protected separately.
 const PRODUCTION_ASSIGNMENT_LOCKED_STATUSES = new Set(['Ready', 'Ready for Collection', 'Completed']);
+
+// Fabric an order still has to be given, and whether the shop has enough of it. A
+// garment's fabric that has not been released yet is wanted from stock; where an
+// item holds less than the order needs (nothing at all, when it is out), production
+// cannot go ahead on it. Fabric the customer brings is not stock and is never short.
+const fabricShortages = async (sheet) => {
+  const wanted = new Map();
+  for (const item of Array.isArray(sheet?.items) ? sheet.items : []) {
+    if (item?.fabricAllocated) continue;
+    for (const line of Array.isArray(item?.fabrics) ? item.fabrics : []) {
+      const amount = Number(line?.quantity);
+      if (!line?.fabricId || line.clientSupplied || !(amount > 0)) continue;
+      wanted.set(String(line.fabricId), (wanted.get(String(line.fabricId)) || 0) + amount);
+    }
+  }
+  if (!wanted.size) return [];
+  const rows = await Fabric.findAll({ where: { id: [...wanted.keys()] }, attributes: ['id', 'name', 'unit', 'quantity'] });
+  return rows
+    .map((row) => ({ fabricId: row.id, name: row.name, unit: row.unit, needed: inventoryDecimal(wanted.get(String(row.id))), available: Number(row.quantity) || 0 }))
+    .filter((entry) => entry.available < entry.needed);
+};
+const fabricHoldReason = (shortages) => `Fabric ${shortages.some((entry) => entry.available <= 0) ? 'out of stock' : 'short'}: ${shortages.map((entry) => `${entry.name} (${entry.needed} ${entry.unit} needed, ${entry.available} in stock)`).join('; ')}`;
+// The sheet with its fabric hold put on or taken off to match the stock as it is now.
+const withFabricHold = async (sheet) => {
+  const shortages = await fabricShortages(sheet);
+  if (shortages.length) {
+    return { ...sheet, fabricHold: { reason: fabricHoldReason(shortages), fabrics: shortages, since: sheet.fabricHold?.since || new Date().toISOString() } };
+  }
+  const { fabricHold, ...rest } = sheet;
+  return rest;
+};
+// After stock of these fabrics changed: every open order waiting on one is looked at
+// again, held if it is now short and let go if it no longer is. Returns the orders
+// that are held on the first fabric named, for the alert to say how many.
+const refreshFabricHolds = async (fabricIds) => {
+  const ids = [...new Set(fabricIds.map(String))];
+  if (!ids.length) return [];
+  const mentions = ids.map((id) => `strpos(("SentInvoice"."payload"->'orderSheet')::text, ${db.sequelize.escape(id)}) > 0`).join(' OR ');
+  const rows = await SentInvoice.findAll({ where: { [Op.and]: [db.sequelize.literal(`(${mentions})`), db.sequelize.literal(`("SentInvoice"."payload"->'orderSheet'->>'status') NOT IN ('Ready', 'Ready for Collection', 'Completed')`)] } });
+  const held = [];
+  for (const row of rows) {
+    const sheet = row.payload?.orderSheet;
+    if (!sheet) continue;
+    const next = await withFabricHold(sheet);
+    if (JSON.stringify(next.fabricHold || null) !== JSON.stringify(sheet.fabricHold || null)) {
+      await row.update({ payload: { ...row.payload, orderSheet: next } });
+    }
+    if (next.fabricHold) held.push({ invoiceNumber: row.invoiceNumber, fabricIds: next.fabricHold.fabrics.map((entry) => String(entry.fabricId)) });
+  }
+  return held;
+};
+// Told when stock falls to or below its threshold, or runs out: the Inventory Manager
+// and Admin (and the Owner), and Production when it is gone altogether. Only when the
+// level is crossed, so a stock that stays low does not raise the same alert again.
+const alertStockFall = async (fabric, before) => {
+  const after = Number(fabric.quantity) || 0;
+  const threshold = Number(fabric.lowStockThreshold) || 0;
+  const wasOut = before <= 0;
+  const out = after <= 0;
+  const crossedLow = before > threshold && after <= threshold;
+  if (!(crossedLow || (out && !wasOut))) return;
+  const holding = (await refreshFabricHolds([fabric.id])).filter((entry) => entry.fabricIds.includes(String(fabric.id)));
+  const orders = holding.length ? ` ${holding.length} open order${holding.length === 1 ? ' is' : 's are'} on hold for it.` : '';
+  await notifyRoles(
+    out ? ['owner', 'admin', 'inventory_manager', 'production_manager'] : ['owner', 'admin', 'inventory_manager'],
+    out
+      ? `${fabric.name} is out of stock.${orders}`
+      : `${fabric.name} has fallen to ${after} ${fabric.unit}, at or below its stock threshold of ${threshold}.${orders}`,
+    { fabricId: fabric.id, event: out ? 'stock_out' : 'low_stock' }
+  );
+};
 // Why an order cannot be marked Ready yet, or nothing. Every piece of every
 // garment has to be given to a tailor in each of its departments, and every
 // tailor given work has to have marked it ready.
@@ -4080,7 +4243,10 @@ router.patch('/tracking/order-sheet/:token', asyncHandler(async (req, res) => {
   // sheet changed in this same request.
   const settings = await readSetting(SETTINGS_KEY, {});
   const releasePercent = Number(settings.paymentReleasePercent ?? DEFAULT_SETTINGS.paymentReleasePercent);
-  const blocked = productionBlockReason(invoice, nextOrderSheet, releasePercent);
+  // The order is held if the fabric it still needs is not in stock, as it is now.
+  const heldNow = await withFabricHold(nextOrderSheet);
+  if (heldNow.fabricHold) nextOrderSheet.fabricHold = heldNow.fabricHold; else delete nextOrderSheet.fabricHold;
+  const blocked = productionBlockReason(invoice, nextOrderSheet, releasePercent) || nextOrderSheet.fabricHold?.reason || null;
   // An Owner or Admin may send a held order through anyway, and the override
   // is recorded against the sheet. Accounts may not: approving the invoice is
   // their part, releasing it is not.
@@ -4686,7 +4852,7 @@ router.patch('/jobs/:invoiceNumber/fabrics', requireRole('inventory_manager', 'p
     if (askingForStock) requestedItems.push(items[index].item || `item ${index + 1}`);
   }
 
-  const nextSheet = {
+  const nextSheet = await withFabricHold({
     ...sheet,
     items,
     fabrics: items.flatMap((item) => item.fabrics || []),
@@ -4696,7 +4862,7 @@ router.patch('/jobs/:invoiceNumber/fabrics', requireRole('inventory_manager', 'p
       fabricAllocated: items.every((entry) => entry.fabricAllocated || !(entry.fabrics || []).some((fabric) => fabric.fabricId || fabric.clientSupplied)),
     } : {}),
     updatedAt: new Date().toISOString(),
-  };
+  });
   await saveOrderSheet(invoice, nextSheet);
   if (requestedItems.length) {
     await notifyRoles(
@@ -4962,7 +5128,9 @@ router.patch('/jobs/:invoiceNumber/assignments', requireRole('production_manager
     const settings = await readSetting(SETTINGS_KEY, {});
     const releasePercent = Number(settings.paymentReleasePercent ?? DEFAULT_SETTINGS.paymentReleasePercent);
     const scopedSheet = { ...sheet, items: items.filter((_, index) => requestedIndexes.has(index)) };
-    const blocked = productionBlockReason(invoice, scopedSheet, releasePercent);
+    // Fabric the garments being started still need must be in stock, as it is now.
+    const fabricIssue = (await withFabricHold(scopedSheet)).fabricHold?.reason || null;
+    const blocked = productionBlockReason(invoice, scopedSheet, releasePercent) || fabricIssue;
     if (blocked && !sheet.productionOverride) {
       return res.status(409).json({ success: false, message: blocked });
     }
@@ -5070,8 +5238,14 @@ router.patch('/jobs/:invoiceNumber/scores', requireRole('production_manager', 'o
     // them on its own; a score for one never stands for another.
     const department = String(entry.department || '').trim();
     if (department) {
-      const held = [...new Set((Array.isArray(items[index].tailorAssignments) ? items[index].tailorAssignments : [])
-        .filter((line) => line.tailor === tailor).map((line) => line.department))];
+      const shares = Array.isArray(items[index].tailorAssignments) ? items[index].tailorAssignments : [];
+      let held = [...new Set(shares.filter((line) => line.tailor === tailor).map((line) => line.department))];
+      if (!shares.length) {
+        // An older garment that only names its tailor: the departments of it they work in.
+        const person = await StaffUser.findOne({ where: { displayName: tailor, role: 'tailor' } });
+        const theirs = person ? tailorDepartmentsOf(person) : [];
+        held = (Array.isArray(items[index].departments) ? items[index].departments : []).filter((key) => theirs.includes(key));
+      }
       if (!held.includes(department)) {
         return res.status(400).json({ success: false, message: `${tailor} did not work in that department on item ${index + 1}` });
       }
@@ -5747,6 +5921,9 @@ router.post('/fabrics', requireRole('inventory_manager', 'owner', 'admin'), asyn
     lowStockThreshold: inventoryDecimal(numericThreshold),
     image: safeImageDataUrl(image),
   });
+  if (numericQuantity > 0) {
+    await recordStock(fabric, { type: 'opening', change: numericQuantity, store: storeKey, reason: 'Opening stock when the item was added', by: req.staff });
+  }
   await notifyRoles(
     ['accounts'],
     `${fabric.name} was added to inventory: ${Number(fabric.quantity)} ${fabric.unit}.`,
@@ -5787,6 +5964,19 @@ router.get('/fabrics/:id', onlyItemIds, asyncHandler(async (req, res) => {
   });
 
   res.json({ success: true, data: { fabric, allocations } });
+}));
+
+// An item's stock ledger, newest first: every add, adjustment, release and return,
+// with the reason, who did it (and who approved it) and when, and the balance it left.
+router.get('/fabrics/:id/stock-log', requireRole('inventory_manager', 'owner', 'admin', 'accounts'), onlyItemIds, asyncHandler(async (req, res) => {
+  const fabric = await Fabric.findByPk(req.params.id, { attributes: ['id', 'name', 'unit', 'quantity'] });
+  if (!fabric) return res.status(404).json({ success: false, message: 'Inventory item not found' });
+  const movements = await db.StockMovement.findAll({
+    where: { fabricId: fabric.id },
+    order: [['createdAt', 'DESC'], ['id', 'DESC']],
+    limit: 500,
+  });
+  res.json({ success: true, data: { fabric, movements } });
 }));
 
 // The pictures a Store Manager attached to a clarification — on the invoice
@@ -5900,6 +6090,26 @@ const cleanMovement = (value) => {
   return { action, amount, store, note: String(value?.note || '').trim() };
 };
 const storeNameOf = (key) => listStores().find((entry) => entry.key === key)?.name || (key === 'storage' ? 'Storage' : key);
+// One row in the stock ledger for a change just made to a fabric (read after it was
+// updated, so the balances are the ones that now stand). Written in the same
+// transaction as the change, so a stock change and its record stand or fall together.
+const recordStock = (fabric, { type, change, store = null, reason, reference = null, by, approvedBy = null, transaction }) => db.StockMovement.create({
+  fabricId: fabric.id,
+  fabricName: fabric.name,
+  unit: fabric.unit,
+  type,
+  change: inventoryDecimal(change),
+  balanceAfter: inventoryDecimal(Number(fabric.quantity) || 0),
+  store,
+  storeBalanceAfter: store && fabric.stockByStore && Object.prototype.hasOwnProperty.call(fabric.stockByStore, store) ? inventoryDecimal(Number(fabric.stockByStore[store]) || 0) : null,
+  reason: String(reason || '').trim() || 'No reason given',
+  reference,
+  byName: by?.displayName || by?.name || 'System',
+  byRole: by?.role || null,
+  byId: by?.id || null,
+  approvedBy,
+}, { transaction });
+
 const movementReason = (movement, unit) => `${movement.action === 'add' ? 'Add' : 'Deduct'} ${movement.amount} ${unit} at ${storeNameOf(movement.store)}: ${movement.note}`.trim();
 // The item's changes without the bookkeeping, as they are applied to it.
 const appliedChanges = (changes) => Object.fromEntries(Object.entries(changes || {}).filter(([key]) => key !== ADJUSTMENT_KEY));
@@ -6049,6 +6259,7 @@ router.patch('/inventory-edit-requests/:id/review', requireRole('owner', 'admin'
   let request;
   let fabric;
   let failure = null;
+  let quantityBefore = null;
   await db.sequelize.transaction(async (transaction) => {
     // Read and held, so a recall that arrives at the same moment is either fully before or fully after this.
     request = await InventoryEditRequest.findByPk(req.params.id, { transaction, lock: transaction.LOCK.UPDATE });
@@ -6076,11 +6287,30 @@ router.patch('/inventory-edit-requests/:id/review', requireRole('owner', 'admin'
         changes.stockByStore = balances;
         changes.quantity = inventoryDecimal(Object.values(balances).reduce((sum, value) => sum + Number(value || 0), 0));
       }
+      const totalBefore = Number(fabric.quantity) || 0;
+      quantityBefore = totalBefore;
       await fabric.update(changes, { transaction });
+      // The stock ledger: who asked, why, and who approved it, with the balance it left.
+      const asker = { displayName: request.requestedBy, role: request.requestedByRole || 'inventory_manager', id: request.requestedById };
+      const net = (Number(fabric.quantity) || 0) - totalBefore;
+      if (movement && cleanMovement(movement)) {
+        await recordStock(fabric, {
+          type: 'adjustment', change: movement.action === 'add' ? movement.amount : -movement.amount, store: movement.store,
+          reason: request.reason || movementReason(movement, fabric.unit), reference: `request:${request.id}`, by: asker, approvedBy: owner.displayName, transaction,
+        });
+      } else if (Math.abs(net) > 0.0001) {
+        await recordStock(fabric, { type: 'adjustment', change: net, reason: request.reason || 'Stock changed by an approved edit', reference: `request:${request.id}`, by: asker, approvedBy: owner.displayName, transaction });
+      }
     }
     await request.update({ status: decision, reviewedBy: owner.displayName, reviewedAt: new Date(), reviewNote }, { transaction });
   });
   if (failure) return res.status(failure.status).json({ success: false, message: failure.message });
+  // Stock moved: orders waiting on this fabric are held or let go, and the people who
+  // must act are told if it fell to its threshold or ran out.
+  if (decision === 'Approved' && quantityBefore !== null) {
+    await refreshFabricHolds([fabric.id]);
+    await alertStockFall(fabric, quantityBefore);
+  }
   // Accounts only cares once stock actually changed — a rejection changes
   // nothing on the books, so it doesn't concern them.
   const inventoryDecisionRoles = decision === 'Approved'
@@ -6099,7 +6329,7 @@ router.patch('/inventory-edit-requests/:id/review', requireRole('owner', 'admin'
 // taken from) and its records are removed, all inside the caller's transaction
 // so a failure later in the same request undoes it. Records are read from the
 // allocation table, or from the sheet when an older allocation has none.
-const returnAllocatedFabric = async ({ invoice, orderSheet, targetItem, itemIndex, transaction, only }) => {
+const returnAllocatedFabric = async ({ invoice, orderSheet, targetItem, itemIndex, transaction, only, by = null, why = 'Taken back from the order' }) => {
   const allRows = await InventoryAllocation.findAll({
     where: { invoiceNumber: invoice.invoiceNumber, itemIndex: targetItem ? itemIndex : null },
     transaction,
@@ -6126,6 +6356,7 @@ const returnAllocatedFabric = async ({ invoice, orderSheet, targetItem, itemInde
       quantity: inventoryDecimal(Number(fabric.quantity || 0) + line.amount),
       ...(hasStoreBalances && line.store ? { stockByStore: { ...balances, [line.store]: inventoryDecimal(Number(balances[line.store] || 0) + line.amount) } } : {}),
     }, { transaction });
+    await recordStock(fabric, { type: 'return', change: line.amount, store: line.store || null, reason: `${why} (${invoice.invoiceNumber})`, reference: invoice.invoiceNumber, by, transaction });
     restored.push({ fabricId: fabric.id, name: fabric.name, unit: fabric.unit, quantity: line.amount });
   }
   if (rows.length) await InventoryAllocation.destroy({ where: { id: rows.map((row) => row.id) }, transaction });
@@ -6208,7 +6439,7 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
     // same transaction, so the checks below see it as available again and a
     // refusal below puts everything back as it was.
     if (alreadyAllocated) {
-      returned = await returnAllocatedFabric({ invoice, orderSheet, targetItem, itemIndex, transaction });
+      returned = await returnAllocatedFabric({ invoice, orderSheet, targetItem, itemIndex, transaction, by: req.staff, why: 'Taken back so the fabric could be replaced' });
     }
 
     // Every fabric is read and checked before any of them is deducted, so a
@@ -6249,6 +6480,11 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
         quantity: nextTotal,
         ...(entry.hasStoreBalances ? { stockByStore: { ...entry.balances, [entry.allocationStore]: entry.remaining } } : {}),
       }, { transaction });
+      await recordStock(entry.fabric, {
+        type: 'usage', change: -entry.amount, store: entry.allocationStore,
+        reason: `Released for ${invoice.invoiceNumber}${itemName ? ` (${itemName})` : ''} to ${tailorName}`,
+        reference: invoice.invoiceNumber, by: req.staff, transaction,
+      });
       await InventoryAllocation.create({
         fabricId: entry.fabric.id,
         fabricName: entry.fabric.name,
@@ -6348,6 +6584,9 @@ router.post('/fabrics/allocate', requireRole('inventory_manager', 'owner', 'admi
     };
   });
 
+  // Stock moved: any other order waiting on these fabrics is held or let go.
+  await refreshFabricHolds([...allocationResult.allocated, ...returned].map((line) => line.fabricId));
+
   for (const entry of allocationResult.low) {
     // Nothing left is its own, louder notice; Inventory and Production plan around it.
     const out = Number(entry.remaining) <= 0;
@@ -6419,7 +6658,7 @@ router.post('/fabrics/allocate/release', requireRole('owner', 'admin'), asyncHan
       throw error;
     }
     const partial = Boolean(fabricKey) && remainingFabrics.length > 0;
-    const restored = await returnAllocatedFabric({ invoice, orderSheet, targetItem, itemIndex, transaction, only: partial ? fabricKey : undefined });
+    const restored = await returnAllocatedFabric({ invoice, orderSheet, targetItem, itemIndex, transaction, by: req.staff, why: 'Released fabric taken back', only: partial ? fabricKey : undefined });
 
     // What is left once one fabric has come off and others stay.
     const reduced = (entry) => {
@@ -6464,6 +6703,8 @@ router.post('/fabrics/allocate/release', requireRole('owner', 'admin'), asyncHan
     outcome = { orderSheet: nextOrderSheet, restored, itemName: targetItem?.item || '' };
   });
 
+  // Stock came back, so orders held for want of it are looked at again.
+  await refreshFabricHolds(outcome.restored.map((line) => line.fabricId));
   const what = outcome.restored.map((line) => `${line.quantity} ${line.unit} of ${line.name}`).join(', ');
   await notifyRoles(
     ['inventory_manager', 'production_manager'],

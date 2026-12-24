@@ -197,7 +197,7 @@ const listOrders = async (query) => {
       if (String(row.orderNumber || '').toLowerCase().includes(needle.replace(/^#/, '')) || String(row.orderNumber || '').toLowerCase().includes(needle)) return true;
       const customer = row.customer || { fullName: row.details?.customerName, email: row.details?.email, phone: row.details?.phone };
       if (customer && (String(customer.fullName || '').toLowerCase().includes(needle) || String(customer.email || '').toLowerCase().includes(needle))) return true;
-      return digits.length >= 4 && customer && phoneKey(customer.phone).includes(digits.slice(-10));
+      return digits.length >= 4 && customer && phoneKey(customer.phone).includes(digits.replace(/^0+/, '').slice(-10));
     });
     total = matched.length;
     rows = matched.slice((page - 1) * pageSize, page * pageSize);
