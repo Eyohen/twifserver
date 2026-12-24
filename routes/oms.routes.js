@@ -857,6 +857,25 @@ const paymentActivityAt = (createdAt, payload = {}) => {
   return times.length ? new Date(Math.max(...times)) : new Date(0);
 };
 
+// Who did something, by their real role. Invoices store the staff member's id and name, not
+// their role, and the Accountant's pages used to print "Store Manager" beside every
+// submitter — including the Owner. Roles are read from the staff list, kept for a minute.
+const staffRoleCache = { byId: new Map(), byName: new Map(), loadedAt: 0 };
+const refreshStaffRoles = async () => {
+  if (Date.now() - staffRoleCache.loadedAt < 60000) return;
+  staffRoleCache.loadedAt = Date.now();
+  try {
+    const rows = await StaffUser.findAll({ attributes: ['id', 'displayName', 'role'] });
+    staffRoleCache.byId = new Map(rows.map((row) => [String(row.id), row.role]));
+    staffRoleCache.byName = new Map(rows.map((row) => [String(row.displayName || '').trim().toLowerCase(), row.role]));
+  } catch (error) {
+    staffRoleCache.loadedAt = 0;
+  }
+};
+const roleOfStaff = (id, name) => (id && staffRoleCache.byId.get(String(id)))
+  || staffRoleCache.byName.get(String(name || '').trim().toLowerCase())
+  || null;
+
 const formatSentInvoice = (invoice) => {
   const payload = invoice.payload || {};
   const firstItem = Array.isArray(payload.items) ? payload.items[0] : null;
@@ -866,6 +885,7 @@ const formatSentInvoice = (invoice) => {
     customer: invoice.customerName,
     store: storeShortLabel(invoice.store),
     createdBy: invoice.createdByName,
+    createdByRole: payload.createdByRole || roleOfStaff(invoice.createdByStaffId, invoice.createdByName),
     createdByStaffId: invoice.createdByStaffId,
     // The real timestamp. This used to be pre-formatted as "14 Aug 2026", which
     // every date filter in the app then compared against an ISO date as a
@@ -946,6 +966,7 @@ const formatSentInvoice = (invoice) => {
     balanceDue: Number(payload.balanceDue ?? invoice.total ?? 0),
     paid: payload.paid ?? payload.amountPaid ?? payload.amountReceived ?? payload.paymentAmount ?? null,
     paymentHistory: paymentHistoryForList(payload.paymentHistory),
+    paymentCorrections: Array.isArray(payload.paymentCorrections) ? payload.paymentCorrections : [],
     invoiceDate: payload.invoiceDate || invoice.createdAt,
     notes: payload.notes || '',
     storeKey: invoice.store,
@@ -2471,6 +2492,7 @@ const keepStoredStyleImages = (incoming, stored) => {
 };
 
 router.get('/invoices/sent', asyncHandler(async (req, res) => {
+  await refreshStaffRoles();
   // A store manager assigned to a specific store sees only that store's
   // invoices; 'all' (and every other role) is unrestricted. Customers are
   // deliberately left unscoped elsewhere — only invoices/order sheets are.
@@ -2601,6 +2623,7 @@ router.get('/invoices/sent', asyncHandler(async (req, res) => {
 // every invoice fits in the 100 most recent that /invoices/sent returns, and
 // an older one must still be reachable rather than silently disappearing.
 router.get('/invoices/sent/:invoiceNumber', asyncHandler(async (req, res) => {
+  await refreshStaffRoles();
   const invoice = await SentInvoice.findOne({ where: { invoiceNumber: req.params.invoiceNumber } });
   if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found' });
 
@@ -3365,6 +3388,97 @@ router.patch('/invoices/:invoiceNumber/payment', requireRole('accounts', 'owner'
   res.json({ success: true, data: { invoice: formatSentInvoice(refreshed) } });
 }));
 
+// Correcting a payment that was recorded wrongly — an invoice marked Fully Paid that
+// was not, or the other way round. Only an Owner or Admin may do it, and always with
+// a reason. Nothing is erased: the payments already on the invoice stay in its
+// history, and the correction is added to it as an entry of its own (a negative one
+// when money is taken off) so the totals and revenue follow, together with who did it,
+// when, the status before and after, and why.
+router.patch('/invoices/:invoiceNumber/payment-correction', requireRole('owner', 'admin'), asyncHandler(async (req, res) => {
+  const invoice = await SentInvoice.findOne({ where: { invoiceNumber: req.params.invoiceNumber } });
+  if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found' });
+
+  const target = String(req.body?.paymentStatus || '');
+  if (!['unpaid', 'partial_paid', 'fully_paid'].includes(target)) {
+    return res.status(400).json({ success: false, message: 'Choose Unpaid, Partially Paid or Fully Paid' });
+  }
+  const reason = String(req.body?.reason || '').trim().slice(0, 1000);
+  if (reason.length < 5) {
+    return res.status(400).json({ success: false, message: 'Say why the payment record is being corrected' });
+  }
+
+  const payload = invoice.payload || {};
+  const payable = Math.max(0, Number(invoice.total || 0));
+  const previousPaid = Math.max(0, Number(payload.paid ?? payload.amountPaid ?? payload.amountReceived ?? 0) || 0);
+  const previousStatus = invoice.paymentStatus;
+
+  let newPaid;
+  if (target === 'unpaid') newPaid = 0;
+  else if (target === 'fully_paid') newPaid = payable;
+  else {
+    newPaid = Number(req.body?.amountPaid);
+    if (!Number.isFinite(newPaid) || newPaid <= 0 || newPaid >= payable) {
+      return res.status(400).json({ success: false, message: `For Partially Paid, enter an amount above 0 and below ${naira(payable)}` });
+    }
+  }
+  newPaid = roundMoney(newPaid);
+  if (newPaid === roundMoney(previousPaid) && target === previousStatus) {
+    return res.status(409).json({ success: false, message: 'The invoice already reads that way' });
+  }
+
+  const now = new Date().toISOString();
+  const difference = roundMoney(newPaid - previousPaid);
+  const by = req.staff?.displayName || 'Owner';
+  const entryId = crypto.randomUUID();
+  const correction = {
+    id: entryId,
+    at: now,
+    by,
+    byRole: req.staff?.role || '',
+    previousStatus,
+    newStatus: target,
+    previousPaid,
+    newPaid,
+    reason,
+  };
+  const history = [
+    ...(Array.isArray(payload.paymentHistory) ? payload.paymentHistory : []),
+    // The amount is the change in money received, so the history still adds up to what was paid.
+    ...(difference !== 0 ? [{
+      id: entryId,
+      amount: difference,
+      method: 'correction',
+      correction: true,
+      note: `Payment record corrected from ${paymentStatusLabel(previousStatus)} to ${paymentStatusLabel(target)}: ${reason}`,
+      recordedBy: by,
+      recordedAt: now,
+      reviewStatus: 'Approved',
+      reviewedBy: by,
+      reviewedAt: now,
+    }] : []),
+  ];
+  await invoice.update({
+    paymentStatus: target,
+    ...(['Unpaid', 'Partial Paid', 'Fully Paid'].includes(invoice.orderStatus) ? { orderStatus: paymentStatusLabel(target) } : {}),
+    payload: {
+      ...payload,
+      paid: newPaid,
+      balanceDue: roundMoney(Math.max(0, payable - newPaid)),
+      paymentHistory: history,
+      paymentCorrections: [...(Array.isArray(payload.paymentCorrections) ? payload.paymentCorrections : []), correction],
+      paymentUpdatedAt: now,
+    },
+  });
+
+  const refreshed = await SentInvoice.findOne({ where: { invoiceNumber: req.params.invoiceNumber } });
+  await notifyRoles(
+    ['store_manager', 'owner', 'admin', 'accounts'],
+    `${by} corrected ${invoice.invoiceNumber} from ${paymentStatusLabel(previousStatus)} to ${paymentStatusLabel(target)}. Reason: ${reason}`,
+    { invoiceNumber: invoice.invoiceNumber, event: 'payment_recorded', title: 'Payment record corrected' },
+  );
+  res.json({ success: true, data: { invoice: formatSentInvoice(refreshed) } });
+}));
+
 router.get('/track/:token', asyncHandler(async (req, res) => {
   const invoice = await findSentInvoiceByTrackingToken(req.params.token);
 
@@ -3497,6 +3611,8 @@ router.get('/track/:token/profile', asyncHandler(async (req, res) => {
     success: true,
     data: {
       profile: {
+        // The order whose link the customer came from, so the profile can open on it.
+        viewedInvoiceNumber: sourceInvoice.invoiceNumber,
         name: sourceInvoice.customerName,
         phone: sourceInvoice.customerPhone || '',
         email: sourceInvoice.customerEmail || '',
@@ -7348,7 +7464,7 @@ const periodBound = (value, endOfDay) => {
 const revenueReceivedBetween = async (startDate, endDate) => {
   const [[revenueRow]] = await db.sequelize.query(
     `SELECT COALESCE(SUM(amount), 0)::float AS total FROM (
-       SELECT CASE WHEN (e->>'amount') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (e->>'amount')::numeric ELSE 0 END AS amount
+       SELECT CASE WHEN (e->>'amount') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (e->>'amount')::numeric ELSE 0 END AS amount
        FROM "SentInvoices" s, jsonb_array_elements(s."payload"->'paymentHistory') e
        WHERE jsonb_typeof(s."payload"->'paymentHistory') = 'array'
          AND (e->>'recordedAt') ~ '^\\d{4}-\\d{2}-\\d{2}'

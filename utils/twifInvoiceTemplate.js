@@ -180,7 +180,7 @@ const createTwifInvoiceHtml = ({
   <title>Twif Invoice ${safeInvoiceNumber}</title>
 </head>
 <body style="margin:0;padding:0;background:#e8e8e8;font-family:Arial,Helvetica,sans-serif;color:#2a2a2a;letter-spacing:0.01px;">
-  ${discountPending ? '<div aria-hidden="true" data-watermark="pending-approval" style="position:fixed;top:0;left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;pointer-events:none;z-index:9999;"><span style="transform:rotate(-30deg);font-size:96px;font-weight:900;letter-spacing:6px;color:rgba(194,69,58,0.28);border:8px solid rgba(194,69,58,0.28);padding:6px 28px;white-space:nowrap;">PENDING APPROVAL</span></div>' : ''}
+  ${discountPending ? '<div aria-hidden="true" data-watermark="pending-approval" style="position:fixed;top:0;left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;pointer-events:none;z-index:9999;overflow:hidden;"><span style="transform:rotate(-30deg);font-size:min(6.5vw,52px);font-weight:900;letter-spacing:0.05em;color:rgba(194,69,58,0.28);border:0.1em solid rgba(194,69,58,0.28);padding:0.08em 0.4em;white-space:nowrap;">PENDING APPROVAL</span></div>' : ''}
   <div style="display:none;overflow:hidden;line-height:1px;opacity:0;max-height:0;max-width:0;">
     Invoice ${safeInvoiceNumber} from ${storeLabel}. ${outstanding > 0 ? `Balance due ${formatNaira(outstanding)}.` : `Paid in full — ${formatNaira(computedBalance)} received, thank you.`}
   </div>
